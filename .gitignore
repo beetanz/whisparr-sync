@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+_site/
+dev.toml
+*.sqlite
+logs/
