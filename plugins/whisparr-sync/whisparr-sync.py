@@ -4,15 +4,23 @@
 # =========================
 import argparse
 import csv
+import errno
 import json
 import logging
+import os
+import posixpath
 import sys
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import requests
-import tomli
+try:
+    import tomllib as tomli  # Python 3.11+ stdlib
+except ImportError:
+    import tomli  # type: ignore[no-redef]  # backport for Python <3.11
 from config import (PluginConfig, load_config_logging, safe_json_preview,
                     switch_scene_log, truncate_path)
 from pydantic import (BaseModel, ConfigDict, Field, ValidationError,
@@ -22,7 +30,7 @@ from stashapi import log as stash_log
 from stashapi.stashapp import StashInterface
 from urllib3.util.retry import Retry
 
-logger: logging.Logger
+logger: logging.Logger = logging.getLogger("whisparr_sync")
 # =========================
 # Custom Exceptions
 # =========================
@@ -38,6 +46,35 @@ class SceneNotFoundError(WhisparrError):
 
 class ManualImportError(WhisparrError):
     pass
+
+
+class SceneOutcomeError(WhisparrError):
+    """A non-success outcome reported with its own result label.
+
+    None of these labels is "Success", so bulk resume retries the scene.
+    """
+
+    result = "Failed"
+
+
+class ImportConflictError(SceneOutcomeError):
+    """Whisparr already holds a different file, or the destination is taken."""
+
+    result = "Conflict"
+
+
+class FileCollisionError(ImportConflictError):
+    """A different file already exists where a Stash file would be moved."""
+
+
+class MoveRequiredError(SceneOutcomeError):
+    """The file is outside Whisparr's folder and MOVE_FILES is off."""
+
+    result = "NeedsMove"
+
+
+class NoFilesError(SceneOutcomeError):
+    result = "NoFiles"
 
 
 # =========================
@@ -83,21 +120,69 @@ def map_to_local_fs(path: Path, mappings: dict) -> Path:
     Preserves full relative path including filename.
     Handles leading slashes and Windows/Unix normalization.
     """
-    path_str = path.as_posix()  # keep forward slashes
-    logger.debug("Original path: %s", path_str)
+    path_str = Path(path).as_posix()  # keep forward slashes
 
+    # Longest matching prefix wins, so nested mappings behave predictably.
+    best: Optional[Tuple[str, str]] = None
     for server_prefix, local_prefix in mappings.items():
         server_prefix = Path(server_prefix).as_posix().rstrip("/")
         local_prefix = Path(local_prefix).as_posix().rstrip("/")
+        if path_str == server_prefix or path_str.startswith(server_prefix + "/"):
+            if best is None or len(server_prefix) > len(best[0]):
+                best = (server_prefix, local_prefix)
 
-        # Remove any trailing slash from path before matching
-        if path_str.startswith(server_prefix + "/") or path_str == server_prefix:
-            rel_path = path_str[len(server_prefix) :].lstrip("/")
-            mapped_path = Path(local_prefix) / Path(rel_path)
-            return mapped_path
+    if best is None:
+        return Path(path_str)
+    rel_path = path_str[len(best[0]) :].lstrip("/")
+    return Path(best[1] or "/") / rel_path if rel_path else Path(best[1] or "/")
 
-    # No mapping applied, return original path
-    return path
+
+def normalize_path(path: Union[str, Path]) -> str:
+    """Normalise a POSIX path for comparison (no symlink resolution)."""
+    return posixpath.normpath(Path(path).as_posix())
+
+
+def is_within(child: str, parent: str) -> bool:
+    """True if normalised path `child` is inside directory `parent`."""
+    parent = parent.rstrip("/") or "/"
+    return child == parent or child.startswith(parent if parent == "/" else parent + "/")
+
+
+def safe_move(source: Path, target: Path) -> None:
+    """Move `source` to `target` without ever overwriting another file.
+
+    The target name is reserved with O_CREAT|O_EXCL, so a concurrent mover or
+    an existing file makes this fail instead of being clobbered. The rename
+    then only replaces our own empty placeholder. Same-file moves are no-ops.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        if source.exists() and os.path.samefile(source, target):
+            logger.info("Already in place: %s", target)
+            return
+        raise FileCollisionError(
+            f"Not moving {source}: {target} already exists and is a different file"
+        )
+    os.close(fd)
+    try:
+        os.rename(source, target)
+    except OSError as e:
+        try:
+            if target.stat().st_size == 0:
+                target.unlink()
+        except OSError:
+            pass
+        if e.errno == errno.EXDEV:
+            raise WhisparrError(
+                f"Cannot move {source} to {target}: different filesystems. "
+                f"Move it manually or put Stash's library on the same filesystem."
+            ) from e
+        raise
+    if not target.is_file() or source.exists():
+        raise WhisparrError(f"Move of {source} to {target} could not be verified")
+    logger.info("Moved %s -> %s", source, target)
 
 
 # =========================
@@ -127,7 +212,7 @@ class FileQualityWrapper(RetrievedModel):
 class ManualImportFile(BuiltModel):
     path: str
     movieId: int
-    folderName: str
+    folderName: Optional[str] = None
     releaseGroup: str = ""
     languages: List[dict] = Field(
         default_factory=lambda: [{"id": 1, "name": "English"}]
@@ -164,13 +249,39 @@ class ManualImportCommand(Command):
 
 class CommandResponse(RetrievedModel):
     id: int
+    name: str = ""
     result: str = "unknown"
     status: str = "queued"
+    message: Optional[str] = None
+    exception: Optional[str] = None
+
+
+# Terminal CommandStatus values other than "completed" (Whisparr serialises
+# the enum as camelCase strings).
+COMMAND_FAILED_STATUSES = frozenset({"failed", "aborted", "cancelled", "orphaned"})
 
 
 class RenameCommand(Command):
+    # Whisparr's RenameFilesCommand takes a single movieId and the IDs of the
+    # movie files to rename. Sending movieIds (as before) leaves Files null and
+    # renames nothing.
     name: str = "RenameFiles"
-    movieIds: List[int]
+    movieId: int
+    files: List[int]
+
+
+class MovieFile(RetrievedModel):
+    id: int
+    movieId: int
+    path: Optional[str] = None
+    size: Optional[int] = None
+
+
+class RenamePreview(RetrievedModel):
+    movieId: int
+    movieFileId: int
+    existingPath: str = ""
+    newPath: str = ""
 
 
 class RefreshMovieCommand(Command):
@@ -196,9 +307,10 @@ class WhisparrScene(RetrievedModel):
 
 class ManualImportPreviewFile(RetrievedModel):
     path: Path
-    folderName: str
-    size: int
-    quality: Optional[FileQualityWrapper]
+    folderName: Optional[str] = None
+    size: int = 0
+    quality: Optional[FileQualityWrapper] = None
+    rejections: List[Dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("path", mode="before")
     def convert_path(cls, v: Any) -> Optional[Path]:
@@ -207,6 +319,7 @@ class ManualImportPreviewFile(RetrievedModel):
 
 class StashFile(RetrievedModel):
     path: Optional[Path]
+    size: Optional[int] = None
 
     @field_validator("path", mode="before")
     def to_path(cls, v: Any) -> Optional[Path]:
@@ -309,89 +422,14 @@ def http_json(
         raise WhisparrError(f"HTTP request failed for {method} {url}: {e}") from e
 
 
-class FileManager:
-    def __init__(self, config: PluginConfig, source: Path, destination: Path):
-        self.og_source: Path = source.parent
-        self.og_destination: Path = destination
-        self.name: str = source.name
-        # Apply path mapping
-        self.source: Path = self._path_mapping(source.parent, config.PATH_MAPPING)
-        self.destination: Path = self._path_mapping(destination, config.PATH_MAPPING)
+@dataclass
+class ImportPlan:
+    """What to do with a scene's file. Paths are in Stash's namespace."""
 
-    def _path_mapping(self, path: Path, pathmap: dict) -> Path:
-        """
-        Map a server path to the local filesystem if a pathmap is provided.
-        """
-        if pathmap:
-            logger.warning("Mapping paths: %s", pathmap)
-            return map_to_local_fs(path, pathmap)
-        return path
-
-    def exists(self) -> Path:
-        source_file = (self.source / self.name).resolve()
-        destination_file = (self.destination / self.name).resolve()
-
-        # Same physical file → check once
-        if source_file == destination_file:
-            if source_file.exists():
-                logger.debug("Source and destination are the same file")
-                return source_file
-
-        if source_file.exists():
-            logger.debug("File is in Stash Directory")
-            return source_file
-
-        if destination_file.exists():
-            logger.debug("File is in the Whisparr Directory")
-            return destination_file
-
-        logger.error("Unable to Locate the File. Dumping info.")
-        logger.error("Source: %s", source_file)
-        logger.error("Destination: %s", destination_file)
-        raise FileNotFoundError(source_file)
-
-    def move(self, source: Path, retries: int = 5, delay: float = 0.5) -> bool:
-        try:
-            # Ensure source exists
-            if not source.is_file():
-                logger.warning("Source file does not exist: %s", self.source)
-                return False
-
-            # Construct full destination path
-            target_file = (self.destination / self.name).resolve()
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            logger.info("source: %s", source)
-            logger.info("target_file: %s", target_file)
-            if source != target_file:
-                # Move/replace the file
-                source.replace(target_file)
-
-                # Retry checking if the file exists with exponential backoff
-                for attempt in range(retries):
-                    if target_file.is_file():
-                        logger.info(
-                            "File moved successfully: %s -> %s",
-                            self.source,
-                            target_file,
-                        )
-                        return True
-                    sleep_time = delay * (2**attempt)  # Exponential backoff
-                    time.sleep(sleep_time)
-
-                logger.warning(
-                    "File move completed but target file still not found after retries: %s",
-                    target_file,
-                )
-                return False
-            else:
-                logger.info("File is already in the correct directory")
-                return False
-
-        except Exception as e:
-            logger.exception(
-                "Failed to move file %s -> %s: %s", self.source, target_file, e
-            )
-            return False
+    action: str  # "already_imported" | "import"
+    stash_file: StashFile
+    target: Path  # where the file is / will be inside Whisparr's movie folder
+    source: Optional[Path] = None  # set when the file must be moved first
 
 
 # =========================
@@ -414,26 +452,53 @@ class WhisparrInterface:
         self.move: bool = config.MOVE_FILES
         self.http_json = http_func
         self.rename: bool = config.WHISPARR_RENAME
-        self.root_dir: str = str(config.ROOT_FOLDER)
+        self.root_dir: str = str(config.ROOT_FOLDER) if config.ROOT_FOLDER else ""
         self.qualprofile: str = config.QUALITY_PROFILE
-        self.config: Dict = config
-        self.filenames: str = stash_scene.files
+        self.config: "PluginConfig" = config
+        self.filenames: List[StashFile] = stash_scene.files
+        self.dry_run: bool = config.DRY_RUN
 
     def process_scene(self) -> None:
-        """
-        Process the Stash scene: find it in Whisparr, create if missing,
-        and handle file imports/moves.
-        """
-        self.whisparr_scene = self.find_existing_scene()
+        """Find or create the scene in Whisparr, import its file, rename.
 
+        Whisparr stores one file per scene, and importing a file into a scene
+        that already has one replaces (deletes) the old file. So this never
+        imports over an existing file: it either confirms the existing file is
+        the Stash file, or reports a Conflict. DRY_RUN makes no changes.
+        """
+        if self.dry_run:
+            logger.info("[DRY-RUN] Would process scene: %s", self.stash_scene.title)
+
+        self.whisparr_scene = self.find_existing_scene()
         if not self.whisparr_scene:
             self.create_scene()
+            if self.dry_run:
+                logger.info(
+                    "[DRY-RUN] Would import %s after creating the scene",
+                    self._primary_file().path,
+                )
+                return
             self.whisparr_scene = self.find_existing_scene()
-        did_move_files = self.process_stash_files()
-        logger.debug("Did any file move operations happen? %s", did_move_files)
-        if did_move_files:
+            if not self.whisparr_scene:
+                raise SceneNotFoundError(
+                    f"Created '{self.stash_scene.title}' but Whisparr did not return it"
+                )
+
+        self._wait_for_movie_idle()
+        plan = self.plan_import()
+        if self.dry_run:
+            self._log_plan(plan)
+            return
+
+        if plan.action == "import":
+            self.import_file(plan)
+        else:
+            logger.info("Already imported: %s", plan.target)
+
+        if self.rename:
+            self.rename_files()
+        elif plan.action == "import":
             self._queue_command("RefreshMovie")
-        self.import_stash_file()
 
     def find_existing_scene(self) -> Optional[WhisparrScene]:
         status, scenes = self.http_json(
@@ -458,8 +523,15 @@ class WhisparrInterface:
         Create a Whisparr scene based on the Stash scene.
         Guaranteed to have a stashdb_id at this point.
         """
-        # Assert stashdb_id exists to satisfy mypy
         stashdb_id: str = self.stash_scene.stashdb_id  # type: ignore[assignment]
+        root_folder = self.get_default_root_folder()
+
+        if self.dry_run:
+            logger.info(
+                "[DRY-RUN] Would create Whisparr movie: %s (root: %s)",
+                self.stash_scene.title, root_folder,
+            )
+            return
 
         scene_payload = WhisparrSceneCreate(
             title=self.stash_scene.title,
@@ -467,7 +539,7 @@ class WhisparrInterface:
             stashId=stashdb_id,
             monitored=self.monitored,
             qualityProfileId=self.get_default_quality_profile(),
-            rootFolderPath=self.get_default_root_folder(),
+            rootFolderPath=root_folder,
             addOptions={
                 "monitor": "movieOnly" if self.monitored else "none",
                 "searchForMovie": False,
@@ -492,50 +564,350 @@ class WhisparrInterface:
             logger.error(msg)
             raise WhisparrError(msg)
 
-    def process_stash_files(self):
-        """Process each file in the Stash scene."""
-        if not self.whisparr_scene:
-            raise SceneNotFoundError(
-                "Whisparr scene not set up. Call process_scene() first."
+    # ----------------------------------------------------------------
+    # Planning (read-only)
+    # ----------------------------------------------------------------
+    def _to_local(self, whisparr_path: Union[str, Path]) -> str:
+        """Whisparr path -> normalised path as Stash sees it (PATH_MAPPING)."""
+        mapped = map_to_local_fs(Path(whisparr_path), self.config.PATH_MAPPING or {})
+        return normalize_path(mapped)
+
+    def _primary_file(self) -> StashFile:
+        files = [f for f in self.filenames if f.path]
+        if not files:
+            raise NoFilesError(f"'{self.stash_scene.title}' has no files in Stash")
+        if len(files) > 1:
+            logger.info(
+                "'%s' has %d files in Stash; Whisparr stores one file per scene, "
+                "so only Stash's primary file is used: %s",
+                self.stash_scene.title,
+                len(files),
+                files[0].path,
             )
-        Stashfilez = []
-        for stash_path in self.stash_scene.paths:
-            try:
-                logger.info("Checking Stash file: %s", truncate_path(stash_path))
-                filehandl = FileManager(
-                    self.config, source=stash_path, destination=self.whisparr_scene.path
-                )
-                logger.info("File is at %s", filehandl.exists())
-                Stashfilez.append(filehandl)
-            except Exception as e:
-                logger.exception(
-                    "Error processing file %s: %s", truncate_path(stash_path), e
-                )
+        return files[0]
 
-        files_moved = []
-        if self.move:
-            for file in Stashfilez:
-                source = file.exists()
-                moved = file.move(source)
-                files_moved.append(moved)
-        return any(files_moved)
+    def _match_existing(self, movie_file: MovieFile) -> Optional[StashFile]:
+        """Which Stash file (if any) is the file Whisparr already holds."""
+        if not movie_file.path:
+            return None
+        whisparr_local = self._to_local(movie_file.path)
+        files = [f for f in self.filenames if f.path]
+        for f in files:
+            if normalize_path(f.path) == whisparr_local:
+                return f
+        # Whisparr may have renamed the file since Stash last scanned it: the
+        # old Stash path is gone and Whisparr's file has the same size.
+        if movie_file.size is not None and os.path.exists(whisparr_local):
+            for f in files:
+                if f.size == movie_file.size and not os.path.exists(normalize_path(f.path)):
+                    logger.info(
+                        "Whisparr's file %s matches Stash file %s by size "
+                        "(renamed since Stash's last scan)",
+                        whisparr_local,
+                        f.path,
+                    )
+                    return f
+        return None
 
-    def import_stash_file(self) -> None:
-        matched_preview = self._get_matching_preview_file()
-        if matched_preview is None:
+    def plan_import(self) -> ImportPlan:
+        assert self.whisparr_scene is not None
+        primary = self._primary_file()
+
+        existing = self._distinct_movie_files()
+        if len(existing) > 1:
+            raise ImportConflictError(
+                f"Whisparr has {len(existing)} files for movie "
+                f"{self.whisparr_scene.id}; expected at most one"
+            )
+        if existing:
+            match = self._match_existing(existing[0])
+            if match is None:
+                raise ImportConflictError(
+                    f"Whisparr already has a different file for "
+                    f"'{self.stash_scene.title}' ({existing[0].path}); not "
+                    f"replacing it. Stash files: "
+                    f"{[str(f.path) for f in self.filenames if f.path]}"
+                )
+            return ImportPlan(
+                "already_imported", match, Path(self._to_local(existing[0].path))
+            )
+
+        movie_dir = self._to_local(self.whisparr_scene.path)
+        src = normalize_path(primary.path)
+        if is_within(src, movie_dir):
+            if not os.path.isfile(src):
+                raise ManualImportError(f"Stash file not found on disk: {src}")
+            return ImportPlan("import", primary, Path(src))
+
+        target = posixpath.join(movie_dir, posixpath.basename(src))
+        src_exists, target_exists = os.path.isfile(src), os.path.exists(target)
+        if src_exists and target_exists:
+            if os.path.samefile(src, target):
+                return ImportPlan("import", primary, Path(target))
+            raise FileCollisionError(
+                f"{target} already exists and is not the Stash file {src}"
+            )
+        if src_exists:
+            if not self.move:
+                raise MoveRequiredError(
+                    f"{src} is outside Whisparr's folder {movie_dir} and "
+                    f"MOVE_FILES is off"
+                )
+            return ImportPlan("import", primary, Path(target), source=Path(src))
+        if target_exists:
+            # Moved on an earlier run; Stash hasn't rescanned yet.
+            if primary.size is not None and os.path.getsize(target) == primary.size:
+                return ImportPlan("import", primary, Path(target))
+            raise FileCollisionError(
+                f"{target} exists but can't be confirmed as Stash file {src} "
+                f"(missing from its Stash path; size differs or unknown)"
+            )
+        raise ManualImportError(f"Stash file not found on disk: {src}")
+
+    def _log_plan(self, plan: ImportPlan) -> None:
+        if plan.action == "already_imported":
+            logger.info("[DRY-RUN] Already imported: %s", plan.target)
             return
-        self._execute_manual_import(matched_preview)
+        if plan.source:
+            logger.info("[DRY-RUN] Would move %s -> %s", plan.source, plan.target)
+        logger.info("[DRY-RUN] Would import %s", plan.target)
         if self.rename:
-            self._queue_command("RenameFiles")
+            logger.info("[DRY-RUN] Would rename files Whisparr flags after import")
+
+    # ----------------------------------------------------------------
+    # Import (mutating)
+    # ----------------------------------------------------------------
+    def import_file(self, plan: ImportPlan) -> None:
+        """Move if needed, import the one file, and verify Whisparr has it."""
+        if plan.source is not None:
+            safe_move(plan.source, plan.target)
+        preview = self._find_preview(plan.target)
+        if preview is None:
+            logger.info("Whisparr already registered %s (its own scan)", plan.target)
         else:
-            self._queue_command("RefreshMovie")
+            command = self._execute_manual_import([preview])
+            self._wait_for_command(command, "ManualImport")
+        self._verify_import(plan.target, preview)
+
+    def _find_preview(self, target: Path) -> Optional[ManualImportPreviewFile]:
+        """The import candidate for `target`, or None if Whisparr already
+        holds exactly that file (verified, not assumed)."""
+        expected = normalize_path(target)
+        previews = self._get_manual_import_preview()
+        matches = [p for p in previews if self._to_local(p.path) == expected]
+        if not matches:
+            registered = [self._to_local(f.path or "") for f in self._distinct_movie_files()]
+            if registered == [expected]:
+                return None
+            raise ManualImportError(
+                f"Whisparr did not offer {expected} for import (scanned "
+                f"{self.whisparr_scene.path}; {len(previews)} candidate(s)). "
+                f"Check PATH_MAPPING if Stash and Whisparr see different paths."
+            )
+        if len(matches) > 1:
+            raise ManualImportError(
+                f"{len(matches)} import candidates map to {expected}; refusing "
+                f"to guess. Check PATH_MAPPING."
+            )
+        preview = matches[0]
+        if preview.rejections:
+            reasons = "; ".join(
+                str(r.get("reason", r)) for r in preview.rejections
+            )
+            raise ManualImportError(f"Whisparr rejected {expected}: {reasons}")
+        return preview
+
+    def _verify_import(
+        self, target: Path, preview: Optional[ManualImportPreviewFile]
+    ) -> None:
+        files = self._distinct_movie_files()
+        expected = normalize_path(target)
+        if len(files) != 1:
+            raise ManualImportError(
+                f"Expected Whisparr to hold 1 file for movie "
+                f"{self.whisparr_scene.id} after import, found {len(files)}"
+            )
+        registered = self._to_local(files[0].path or "")
+        if registered != expected:
+            raise ManualImportError(
+                f"Whisparr registered {files[0].path}, expected {expected}"
+            )
+        if (
+            preview is not None
+            and files[0].size is not None
+            and preview.size
+            and files[0].size != preview.size
+        ):
+            raise ManualImportError(
+                f"Imported file size {files[0].size} != expected {preview.size}"
+            )
+        logger.info("Import verified: %s", files[0].path)
+
+    def rename_files(self) -> None:
+        """Rename this movie's files that don't match Whisparr's naming rules."""
+        assert self.whisparr_scene is not None
+        pending = self._get_rename_previews()
+        if not pending:
+            logger.info("Files already match Whisparr naming; nothing to rename")
+            return
+        file_ids = sorted({p.movieFileId for p in pending})
+        command = self._post_command(
+            RenameCommand(movieId=self.whisparr_scene.id, files=file_ids)
+        )
+        self._wait_for_command(command, "RenameFiles")
+
+        # The rename service logs per-file failures without failing the
+        # command, so check the preview again.
+        still_pending = {p.movieFileId for p in self._get_rename_previews()}
+        for p in pending:
+            if p.movieFileId in still_pending:
+                logger.warning(
+                    "Not renamed (check Whisparr's logs): %s -> %s",
+                    p.existingPath,
+                    p.newPath,
+                )
+            else:
+                logger.info("Renamed %s -> %s", p.existingPath, p.newPath)
+        if still_pending:
+            raise WhisparrError(
+                f"{len(still_pending)} of {len(file_ids)} file(s) were not renamed"
+            )
+
+    def _distinct_movie_files(self) -> List[MovieFile]:
+        """Movie files, one per distinct path.
+
+        Whisparr can register the same path twice when its own disk scan
+        races an import; those rows are the same file, not a conflict.
+        """
+        seen: Dict[str, MovieFile] = {}
+        for f in self._get_movie_files():
+            key = self._to_local(f.path or "")
+            if key in seen:
+                logger.warning(
+                    "Whisparr has duplicate records (ids %s, %s) for %s",
+                    seen[key].id, f.id, f.path,
+                )
+                continue
+            seen[key] = f
+        return list(seen.values())
+
+    def _wait_for_movie_idle(self) -> None:
+        """Wait until no queued/started Whisparr command targets this movie.
+
+        Adding a scene makes Whisparr run RefreshMovie (including a disk
+        scan) in the background. Moving or importing during that scan can
+        double-register the file, so let it finish first.
+        """
+        assert self.whisparr_scene is not None
+        movie_id = self.whisparr_scene.id
+        timeout = float(self.config.COMMAND_TIMEOUT)
+        interval = float(self.config.COMMAND_POLL_INTERVAL)
+        deadline = time.monotonic() + timeout
+        while True:
+            _status, commands = self.http_json(
+                method="GET", url=f"{self.url}/api/v3/command", api_key=self.key
+            )
+            busy = []
+            for c in commands if isinstance(commands, list) else []:
+                if str(c.get("status", "")).lower() not in ("queued", "started"):
+                    continue
+                body = c.get("body") or {}
+                ids = list(body.get("movieIds") or [])
+                if body.get("movieId") is not None:
+                    ids.append(body["movieId"])
+                if movie_id in ids:
+                    busy.append(f"{c.get('name')}#{c.get('id')}")
+            if not busy:
+                return
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for Whisparr to "
+                    f"finish {', '.join(busy)} for movie {movie_id}"
+                )
+            logger.info("Waiting for Whisparr: %s", ", ".join(busy))
+            time.sleep(interval)
+
+    def _get_movie_files(self) -> List[MovieFile]:
+        assert self.whisparr_scene is not None
+        _status, files = self.http_json(
+            method="GET",
+            url=f"{self.url}/api/v3/moviefile",
+            api_key=self.key,
+            params={"movieId": self.whisparr_scene.id},
+            response_model=MovieFile,
+            response_is_list=True,
+        )
+        if not isinstance(files, list):
+            raise WhisparrError(f"Unexpected moviefile response: {files}")
+        return files
+
+    def _get_rename_previews(self) -> List[RenamePreview]:
+        assert self.whisparr_scene is not None
+        _status, previews = self.http_json(
+            method="GET",
+            url=f"{self.url}/api/v3/rename",
+            api_key=self.key,
+            params={"movieId": self.whisparr_scene.id},
+            response_model=RenamePreview,
+            response_is_list=True,
+        )
+        if not isinstance(previews, list):
+            raise WhisparrError(f"Unexpected rename preview response: {previews}")
+        return previews
+
+    def _post_command(self, command: Command) -> CommandResponse:
+        status, resp = self.http_json(
+            method="POST",
+            url=f"{self.url}/api/v3/command",
+            api_key=self.key,
+            body=command,
+            response_model=CommandResponse,
+        )
+        if status not in (200, 201) or not isinstance(resp, CommandResponse):
+            raise WhisparrError(f"{command.name} command was not accepted: {resp}")
+        logger.info("%s command queued (id %s)", command.name, resp.id)
+        return resp
+
+    def _wait_for_command(self, command: CommandResponse, name: str) -> CommandResponse:
+        """Poll a queued command until it finishes. HTTP 201 only means queued."""
+        timeout = float(self.config.COMMAND_TIMEOUT)
+        interval = float(self.config.COMMAND_POLL_INTERVAL)
+        deadline = time.monotonic() + timeout
+        current = command
+        while True:
+            status = current.status.lower()
+            if status == "completed":
+                logger.info("%s command %s completed", name, current.id)
+                return current
+            if status in COMMAND_FAILED_STATUSES:
+                detail = current.exception or current.message or ""
+                raise WhisparrError(
+                    f"{name} command {current.id} {status}: {detail}".rstrip(": ")
+                )
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for {name} command "
+                    f"{current.id} (last status: {status}); it may still finish "
+                    f"in Whisparr"
+                )
+            time.sleep(interval)
+            _status, current = self.http_json(
+                method="GET",
+                url=f"{self.url}/api/v3/command/{command.id}",
+                api_key=self.key,
+                response_model=CommandResponse,
+            )
+            if not isinstance(current, CommandResponse):
+                raise WhisparrError(
+                    f"Unexpected response polling {name} command {command.id}: {current}"
+                )
 
     def _get_manual_import_preview(self) -> List[ManualImportPreviewFile]:
         assert self.whisparr_scene is not None
         params = ManualImportParams(
             folder=self.whisparr_scene.path.as_posix(), movieId=self.whisparr_scene.id
         )
-        status, previews = self.http_json(
+        _status, previews = self.http_json(
             method="GET",
             url=f"{self.url}/api/v3/manualimport",
             api_key=self.key,
@@ -543,25 +915,14 @@ class WhisparrInterface:
             response_model=ManualImportPreviewFile,
             response_is_list=True,
         )
-        if status != 200 or not previews:
-            if self.whisparr_scene.statistics.movieFileCount == len(
-                self.stash_scene.files
-            ):
-                logger.info("File has already been imported to Whisparr")
-            else:
-                raise ManualImportError(f"Manual import preview failed: {previews}")
+        if not isinstance(previews, list):
+            raise ManualImportError(f"Unexpected manual import preview: {previews}")
         return previews
 
-    def _get_matching_preview_file(self) -> Optional[ManualImportPreviewFile]:
-        previews = self._get_manual_import_preview()
-        for g in self.filenames:
-            matched = next((f for f in previews if f.path.name == g.path.name), None)
-        if not matched:
-            logger.info("All files already imported to Whisparr")
-            return None
-        return matched
-
-    def _execute_manual_import(self, preview_file: ManualImportPreviewFile) -> None:
+    def _execute_manual_import(
+        self, preview_files: List[ManualImportPreviewFile]
+    ) -> CommandResponse:
+        """Queue one ManualImport command for all matched files."""
         assert self.whisparr_scene is not None
         command = ManualImportCommand(
             files=[
@@ -571,24 +932,23 @@ class WhisparrInterface:
                     movieId=self.whisparr_scene.id,
                     quality=preview_file.quality,
                 )
+                for preview_file in preview_files
             ]
         )
-        status, resp = self.http_json(
-            method="POST",
-            url=f"{self.url}/api/v3/command",
-            api_key=self.key,
-            body=command,
-        )
-        if status not in (200, 201):
-            raise ManualImportError(f"Manual import command failed: {resp}")
-        logger.info("Manual import executed successfully for %s", preview_file.path)
+        try:
+            resp = self._post_command(command)
+        except WhisparrError as e:
+            raise ManualImportError(f"Manual import command failed: {e}") from e
+        for preview_file in preview_files:
+            logger.info("Queued import of %s", truncate_path(preview_file.path))
+        return resp
 
     def _queue_command(self, commandname: str = "RefreshMovie") -> None:
+        """Fire-and-forget RefreshMovie. Failures are logged, not raised."""
+        if commandname != "RefreshMovie":
+            raise ValueError(f"Unsupported command for _queue_command: {commandname}")
         try:
-            if commandname == "RefreshMovie":
-                command = RefreshMovieCommand(movieIds=[self.whisparr_scene.id])
-            if commandname == "RenameFiles":
-                command = RenameCommand(movieIds=[self.whisparr_scene.id])
+            command = RefreshMovieCommand(movieIds=[self.whisparr_scene.id])
             status, resp = self.http_json(
                 method="POST",
                 url=f"{self.url}/api/v3/command",
@@ -620,23 +980,47 @@ class WhisparrInterface:
         return int(any_id or 1)
 
     def get_default_root_folder(self) -> str:
-        result = self.http_json(
+        """Root folder for a new scene.
+
+        Priority: ROOT_FOLDER_MAP tag, then ROOT_FOLDER, then Whisparr's first
+        root folder. A configured folder that Whisparr doesn't have is an
+        error, never a silent fallback.
+        """
+        _status, rfs = self.http_json(
             method="GET", url=f"{self.url}/api/v3/rootfolder", api_key=self.key
         )
-        rfs: List[Dict[str, str]] = result[1]
+        if not isinstance(rfs, list):
+            raise WhisparrError(
+                f"Unexpected root folder API response (expected list, got "
+                f"{type(rfs).__name__}): {rfs}"
+            )
+        available = {
+            str(rf["path"]).rstrip("/"): str(rf["path"])
+            for rf in rfs
+            if isinstance(rf, dict) and rf.get("path")
+        }
 
-        # Check for configured root_dir
-        if self.root_dir != "":
-            rf = next((rf for rf in rfs if rf["path"] == self.root_dir), None)
-            if rf is not None:
-                return rf["path"]
+        def resolve(wanted: str, source: str) -> str:
+            key = str(wanted).rstrip("/")
+            if key in available:
+                return available[key]
+            raise WhisparrError(
+                f"{source} is '{wanted}', which is not a root folder in "
+                f"Whisparr (available: {sorted(available.values())})"
+            )
 
-        # Fallback to first root folder if available
-        if rfs:
-            return rfs[0]["path"]
+        root_folder_map = getattr(self.config, "ROOT_FOLDER_MAP", None) or {}
+        for tag in self.stash_scene.tags:
+            if tag in root_folder_map:
+                logger.debug("Routing via tag '%s': %s", tag, root_folder_map[tag])
+                return resolve(root_folder_map[tag], f"ROOT_FOLDER_MAP['{tag}']")
 
-        # Safe fallback if list is empty
-        raise ValueError("No root folders returned from API")
+        if self.root_dir:
+            return resolve(self.root_dir, "ROOT_FOLDER")
+
+        if available:
+            return next(iter(available.values()))
+        raise WhisparrError("No root folders returned from Whisparr API")
 
 
 class StashHelpers:
@@ -739,19 +1123,56 @@ def process_single_scene(config, scene_id):
     try:
         whisparr.process_scene()
         logger.info("Scene processing completed successfully.")
+    except SceneOutcomeError as e:
+        logger.warning("%s: %s", e.result, e)
+        return e.result
     except WhisparrError as e:
         logger.exception("Whisparr processing error: %s", e)
         return "Failed"
     except Exception as e:
         logger.exception(f"Unexpected error during scene processing: {e}")
         return "Failed"
-    return "Success"
+    # Not "Success": bulk resume skips Success rows, so a dry run must not
+    # mark scenes as done.
+    return "DryRun" if config.DRY_RUN else "Success"
 
 
 from typing import Optional
 
 
-def bulk_processor(config: "PluginConfig") -> None:
+def _load_already_processed(bulk_results: Path) -> set:
+    """I2: Return set of scene_ids already recorded as Success in the CSV."""
+    done: set = set()
+    if not bulk_results.exists() or bulk_results.stat().st_size == 0:
+        return done
+    with open(bulk_results, newline="") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # skip header
+        for row in reader:
+            if len(row) >= 2 and row[1] == "Success":
+                try:
+                    done.add(int(row[0]))
+                except ValueError:
+                    pass
+    return done
+
+
+def _archive_results(path: Path) -> None:
+    """Rename a results file aside so a fresh run starts empty."""
+    if path.exists() and path.stat().st_size > 0:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archived = path.with_name(f"{path.stem}.{stamp}{path.suffix}")
+        path.rename(archived)
+        logger.info("Archived %s -> %s", path.name, archived.name)
+
+
+def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
+    """Sync every scene. Resumes by skipping scenes recorded as Success.
+
+    fresh=True archives the previous results first, so every scene is
+    processed again (use after config changes, or to pick up scenes that
+    changed since they last succeeded).
+    """
     import sqlite3
 
     stash = StashHelpers.open_conn()
@@ -760,7 +1181,7 @@ def bulk_processor(config: "PluginConfig") -> None:
         sqllite_db_loc: str = generalconf.get("databasePath")
     else:
         sqllite_db_loc = "stash-go.sqlite"
-    # Fetch all scene IDs
+
     try:
         with sqlite3.connect(sqllite_db_loc) as conn:
             cursor = conn.cursor()
@@ -775,34 +1196,62 @@ def bulk_processor(config: "PluginConfig") -> None:
         logger.error("Stash DB is empty! exiting")
         return
 
+    log_dir = Path(config.LOG_FILE_LOCATION) if config.LOG_FILE_LOCATION else Path(".")
+    bulk_results: Path = log_dir / "bulk_results.csv"
+    no_stashdb_results: Path = log_dir / "no_stashdb.csv"  # I5
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        _archive_results(bulk_results)
+        _archive_results(no_stashdb_results)
+
+    # I2: skip scenes already recorded as Success
+    already_done = _load_already_processed(bulk_results)
+    skipped = len([s for s in scene_ids if s in already_done])
+    if skipped:
+        logger.info("Resuming: skipping %d already-processed scenes", skipped)
+
     progress: float = 0
     progress_step: float = 1 / len(scene_ids)
-    bulk_results: Path = Path(f"{config.LOG_FILE_LOCATION}/bulk_results.csv")
 
-    with open(bulk_results, "a", newline="") as records:
+    with (
+        open(bulk_results, "a", newline="") as records,
+        open(no_stashdb_results, "a", newline="") as no_stashdb_file,  # I5
+    ):
         writer = csv.writer(records)
+        no_stashdb_writer = csv.writer(no_stashdb_file)
         if bulk_results.stat().st_size == 0:
-            writer.writerow(["scene_id", "success"])
+            writer.writerow(["scene_id", "result"])
             records.flush()
+        if no_stashdb_results.stat().st_size == 0:
+            no_stashdb_writer.writerow(["scene_id"])
+            no_stashdb_file.flush()
+
         for i, scene in enumerate(reversed(scene_ids), start=1):
-            # stash_log.debug(f"Processing Scene: {scene}")
+            if scene in already_done:  # I2
+                progress += progress_step
+                continue
             try:
-                success: str = process_single_scene(config, scene)
-                writer.writerow([scene, success])
+                result: str = process_single_scene(config, scene)
+                writer.writerow([scene, result])
+                if result == "NoStashDB ID":  # I5
+                    no_stashdb_writer.writerow([scene])
+                    no_stashdb_file.flush()
                 if i % 50 == 0:
                     records.flush()
             except Exception as err:
                 logger.error(f"main function error: {err}")
-                writer.writerow([scene, False])
+                writer.writerow([scene, "Error"])
                 records.flush()
             progress += progress_step
-            # stash_log.progress(progress)
+            if config.BULK_DELAY_SECONDS > 0:  # I3
+                time.sleep(config.BULK_DELAY_SECONDS)
 
 
 def main(
     scene_id: Optional[int] = None,
     dev: Optional[bool] = False,
     bulk: Optional[bool] = False,
+    fresh: Optional[bool] = False,
 ) -> None:
     global logger
     config: Optional["PluginConfig"] = preprocessor(dev)
@@ -811,7 +1260,7 @@ def main(
         return
     if bulk:
         logger.debug("Bulk update started")
-        bulk_processor(config=config)
+        bulk_processor(config=config, fresh=bool(fresh))
     else:
         logger.debug("Starting stage 2 - get Scene ID")
         # 2. Determine scene ID
@@ -822,9 +1271,9 @@ def main(
         scene_id = scene_id or hook_context.get("id")
         if not scene_id:
             stash_log.info("No scene ID provided by hook.")
-            if args.get("mode") == "bulk":
+            if args.get("mode") in ("bulk", "bulk_fresh"):
                 logger.info("Bulk update started")
-                bulk_processor(config=config)
+                bulk_processor(config=config, fresh=args.get("mode") == "bulk_fresh")
             else:
                 stash_log.error("No Scene ID and not bulk, exiting")
             return
@@ -840,5 +1289,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--dev", action="store_true", help="Run in development mode")
     parser.add_argument("--bulk", action="store_true", help="Batch Process all scenes")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="With --bulk: archive previous results and process every scene",
+    )
     args = parser.parse_args()
-    main(scene_id=args.scene_id, dev=args.dev, bulk=args.bulk)
+    main(scene_id=args.scene_id, dev=args.dev, bulk=args.bulk, fresh=args.fresh)

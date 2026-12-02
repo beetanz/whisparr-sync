@@ -55,7 +55,7 @@ def typecheck(c):
 @task
 def test(c):
     """Run tests with coverage."""
-    run_cmd(c, "pytest --cov=whisparr_sync tests")
+    run_cmd(c, "pytest --cov=plugins/whisparr-sync tests")
     print(green("✅ Tests completed successfully"))
 
 @task(help={"fix": "Automatically format code before running other dev tasks."})

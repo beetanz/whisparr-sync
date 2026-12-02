@@ -5,7 +5,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import tomli
+try:
+    import tomllib as tomli  # Python 3.11+ stdlib
+except ImportError:
+    import tomli  # type: ignore[no-redef]  # backport for Python <3.11
 from pydantic import (BaseModel, ConfigDict, Field, ValidationError,
                       field_validator)
 from stashapi import log as stash_log
@@ -27,8 +30,17 @@ class PluginConfig(BaseModel):
     WHISPARR_RENAME: bool = True
     QUALITY_PROFILE: str = "Any"
     ROOT_FOLDER: Optional[Path] = None
+    # Map Stash tag name → Whisparr root folder path (I4)
+    ROOT_FOLDER_MAP: Dict[str, str] = Field(default_factory=dict)
     IGNORE_TAGS: List[str] = Field(default_factory=list)
     DEV_MODE: bool = False
+    # When True, log planned actions but make no API mutations or file moves (I1)
+    DRY_RUN: bool = False
+    # Inter-scene delay in bulk mode to avoid hammering APIs (I3)
+    BULK_DELAY_SECONDS: float = 0.1
+    # How long to wait for Whisparr ManualImport / RenameFiles commands to finish
+    COMMAND_TIMEOUT: float = Field(default=300, gt=0)
+    COMMAND_POLL_INTERVAL: float = Field(default=2, gt=0)
 
     # Logging
     LOG_LEVEL: str = "INFO"
@@ -67,19 +79,81 @@ class PluginConfig(BaseModel):
                 return [t.strip() for t in v.split(",") if t.strip()]
         return list(v)
 
-    @field_validator("LOG_FILE_LOCATION", "ROOT_FOLDER", mode="before")
+    @field_validator("ROOT_FOLDER_MAP", "PATH_MAPPING", mode="before")
+    @classmethod
+    def parse_mapping(cls, v):
+        """Accept a dict (TOML) or a string (Stash UI).
+
+        String forms:
+          JSON object:  {"Tag A": "/data/a", "Tag B": "/data/b"}
+          Pairs:        Tag A=/data/a; Tag B=/data/b
+        """
+        if not v:
+            return {}
+        if isinstance(v, dict):
+            return {str(k): str(val) for k, val in v.items()}
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"invalid JSON object: {e}") from e
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON value must be an object")
+                return {str(k): str(val) for k, val in parsed.items()}
+            result = {}
+            for pair in s.split(";"):
+                if not pair.strip():
+                    continue
+                key, sep, val = pair.partition("=")
+                if not sep or not key.strip() or not val.strip():
+                    raise ValueError(f"expected 'key=value', got {pair.strip()!r}")
+                result[key.strip()] = val.strip()
+            return result
+        return v
+
+    @field_validator("BULK_DELAY_SECONDS", mode="before")
+    @classmethod
+    def non_negative_delay(cls, v):
+        if v in ("", None):
+            return 0.1
+        if float(v) < 0:
+            raise ValueError("must be >= 0")
+        return v
+
+    @field_validator("ROOT_FOLDER", mode="before")
     @classmethod
     def normalize_paths(cls, v):
         if v in ("", None):
             return None
         return Path(v).expanduser().resolve()
 
-    @field_validator("WHISPARR_URL", "WHISPARR_KEY", mode="before")
+    @field_validator("LOG_FILE_LOCATION", mode="before")
     @classmethod
-    def not_empty(cls, v: str):
+    def normalize_log_location(cls, v):
+        # Empty means "use the default"; LOG_FILE_LOCATION is not optional.
+        if v in ("", None):
+            v = "./logs"
+        return Path(v).expanduser().resolve()
+
+    @field_validator("WHISPARR_KEY", mode="before")
+    @classmethod
+    def key_not_empty(cls, v: str):
         if not v or not str(v).strip():
             raise ValueError("must not be empty")
         return v.strip()
+
+    @field_validator("WHISPARR_URL", mode="before")
+    @classmethod
+    def normalize_url(cls, v: str):
+        """B4: enforce http:// scheme and strip trailing slash."""
+        if not v or not str(v).strip():
+            raise ValueError("must not be empty")
+        v = v.strip()
+        if not v.startswith(("http://", "https://")):
+            v = f"http://{v}"
+        return v.rstrip("/")
 
 
 # =========================
@@ -179,18 +253,16 @@ def safe_json_preview(data: Any) -> str:
 # Logging
 # =========================
 def switch_scene_log(logger: logging.Logger, scene_id: int):
-    """Switch the log file to a new scene-specific file."""
+    """Switch the file log to a scene-specific file. No-op when file logging is disabled."""
     for handler in logger.handlers:
         if isinstance(handler, logging.FileHandler):
             base_dir = Path(handler.baseFilename).parent
             new_file = base_dir / f"scene_{scene_id}.log"
-            # Close current file and reassign
             handler.close()
             handler.baseFilename = str(new_file)
             handler.stream = handler._open()
             logger.info(f"Logging switched to scene {scene_id}")
             return
-    raise RuntimeError("No FileHandler found to switch log file")
 
 
 class ColoredFormatter(logging.Formatter):

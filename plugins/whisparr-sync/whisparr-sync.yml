@@ -12,9 +12,13 @@ hooks:
       - Scene.Update.Post
 tasks:
   - name: "Sync All Scenes to Whisparr"
-    description: Syncs all the scenes in the database to Whisparr
+    description: Syncs all scenes to Whisparr. Resumes a previous run, skipping scenes already recorded as Success.
     defaultArgs:
       mode: bulk
+  - name: "Sync All Scenes to Whisparr (fresh run)"
+    description: Archives previous bulk results and processes every scene again.
+    defaultArgs:
+      mode: bulk_fresh
 settings:
   WHISPARR_URL:
     displayName: Whisparr URL
@@ -32,12 +36,12 @@ settings:
     type: BOOLEAN
   MOVE_FILES:
     displayName: Move Files
-    description: Move files after processing
+    description: Move Stash files that are outside Whisparr's scene folder into it before import. Never overwrites an existing file.
     type: BOOLEAN
 
   WHISPARR_RENAME:
     displayName: Enable Whisparr Rename
-    description: Rename files using Whisparr conventions
+    description: After import, rename the scene's files to match Whisparr's naming settings
     type: BOOLEAN
 
   QUALITY_PROFILE:
@@ -47,13 +51,38 @@ settings:
 
   ROOT_FOLDER:
     displayName: Root Folder
-    description: Optional root folder for downloads
+    description: Whisparr root folder for new scenes. Must exist in Whisparr; leave empty to use the first one.
     type: STRING
 
   IGNORE_TAGS:
     displayName: Ignore Tags
     description: List of tags to ignore when adding
     type: STRING
+
+  ROOT_FOLDER_MAP:
+    displayName: Root Folder by Tag
+    description: 'Send scenes with a given Stash tag to a specific Whisparr root folder. Format: Tag A=/data/a; Tag B=/data/b (or a JSON object). First matching tag wins; overrides Root Folder.'
+    type: STRING
+
+  PATH_MAPPING:
+    displayName: Path Mapping
+    description: 'Translate Whisparr paths to the paths Stash sees, when they differ. Format: /whisparr/prefix=/stash/prefix; ... (or a JSON object).'
+    type: STRING
+
+  DRY_RUN:
+    displayName: Dry Run
+    description: Log what would happen without creating scenes in Whisparr, moving files or importing. Read-only API calls still run.
+    type: BOOLEAN
+
+  BULK_DELAY_SECONDS:
+    displayName: Bulk Delay (seconds)
+    description: Pause between scenes during Sync All Scenes, to avoid overloading Whisparr. Default 0.1.
+    type: NUMBER
+
+  COMMAND_TIMEOUT:
+    displayName: Command Timeout (seconds)
+    description: How long to wait for Whisparr to finish importing or renaming a scene before giving up. Default 300.
+    type: NUMBER
 
   # =========================
   # Logging Configuration

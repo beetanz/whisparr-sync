@@ -5,3 +5,5 @@ _site/
 dev.toml
 *.sqlite
 logs/
+.coverage
+.pytest_cache/

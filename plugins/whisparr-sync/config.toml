@@ -7,6 +7,10 @@ WHISPARR_RENAME = true
 QUALITY_PROFILE = "Any"
 ROOT_FOLDER = ""
 IGNORE_TAGS = []
+DRY_RUN = false
+BULK_DELAY_SECONDS = 0.1
+COMMAND_TIMEOUT = 300
+COMMAND_POLL_INTERVAL = 2
 
 LOG_LEVEL = "INFO"
 LOG_FILE_ENABLE = false
@@ -20,3 +24,14 @@ LOG_FILE_USE_COLOR = false
 LOG_CONSOLE_ENABLE = false
 MAX_LOG_BODY = 1000
 MAX_PATH_LENGTH = 100
+
+# Tables must stay at the end of this file: every key after a [table]
+# header belongs to that table.
+
+# Stash tag -> Whisparr root folder. First matching tag wins; overrides ROOT_FOLDER.
+[ROOT_FOLDER_MAP]
+# "Tag A" = "/data/a"
+
+# Whisparr path prefix -> Stash path prefix, when the two see files at different paths.
+[PATH_MAPPING]
+# "/whisparr/media" = "/stash/media"
