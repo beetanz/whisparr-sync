@@ -1,5 +1,6 @@
 """Tests for WhisparrInterface methods: find_existing_scene, create_scene (live),
-_execute_manual_import, _queue_command, get_default_quality_profile, import_stash_file."""
+_queue_command (RefreshMovie), get_default_quality_profile, process_scene.
+Import, rename and command polling: see test_commands_and_rename.py."""
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -49,6 +50,8 @@ def _make_interface(scene=None, http_mock=None, dry_run=False, rename=True):
     config.PATH_MAPPING = {}
     config.DRY_RUN = dry_run
     config.BULK_DELAY_SECONDS = 0.0
+    config.COMMAND_TIMEOUT = 5
+    config.COMMAND_POLL_INTERVAL = 0.01
 
     http = http_mock or MagicMock()
     iface = WhisparrInterface(config=config, stash_scene=scene, http_func=http)
@@ -119,39 +122,6 @@ class TestCreateScene:
         http.assert_not_called()
 
 
-class TestExecuteManualImport:
-    def test_executes_import_successfully(self):
-        ws = _make_whisparr_scene()
-        iface, http = _make_interface()
-        iface.whisparr_scene = ws
-        http.return_value = (201, {"id": 1})
-
-        preview = ManualImportPreviewFile(
-            path=Path("/whisparr/scenes/test-scene/scene.mp4"),
-            folderName="test-scene",
-            size=1000,
-            quality=None,
-        )
-        iface._execute_manual_import(preview)
-        assert http.call_count == 1
-        assert http.call_args.kwargs["method"] == "POST"
-
-    def test_raises_on_non_2xx(self):
-        ws = _make_whisparr_scene()
-        iface, http = _make_interface()
-        iface.whisparr_scene = ws
-        http.return_value = (500, "error")
-
-        preview = ManualImportPreviewFile(
-            path=Path("/whisparr/scenes/test-scene/scene.mp4"),
-            folderName="test-scene",
-            size=1000,
-            quality=None,
-        )
-        with pytest.raises(WhisparrError):
-            iface._execute_manual_import(preview)
-
-
 class TestQueueCommand:
     def _setup(self, rename=True):
         ws = _make_whisparr_scene()
@@ -159,13 +129,6 @@ class TestQueueCommand:
         iface.whisparr_scene = ws
         http.return_value = (201, {"id": 99, "status": "queued"})
         return iface, http
-
-    def test_queues_rename_files_command(self):
-        iface, http = self._setup()
-        iface._queue_command("RenameFiles")
-        body = http.call_args.kwargs["body"].model_dump()
-        assert body["name"] == "RenameFiles"
-        assert 42 in body["movieIds"]
 
     def test_queues_refresh_movie_command(self):
         iface, http = self._setup()
@@ -195,76 +158,6 @@ class TestGetDefaultQualityProfile:
         iface, http = _make_interface()
         http.return_value = (200, [])
         assert iface.get_default_quality_profile() == 1
-
-
-class TestImportStashFile:
-    def test_queues_rename_after_import_when_rename_enabled(self):
-        ws = _make_whisparr_scene()
-        preview = ManualImportPreviewFile(
-            path=Path("/whisparr/scenes/test/scene.mp4"),
-            folderName="test",
-            size=1000,
-            quality=None,
-        )
-        iface, _ = _make_interface(rename=True)
-        iface.whisparr_scene = ws
-        iface._get_matching_preview_files = MagicMock(return_value=[preview])
-        iface._execute_manual_import = MagicMock()
-        iface._queue_command = MagicMock()
-
-        iface.import_stash_file()
-
-        iface._execute_manual_import.assert_called_once_with(preview)
-        iface._queue_command.assert_called_once_with("RenameFiles")
-
-    def test_queues_refresh_when_rename_disabled(self):
-        ws = _make_whisparr_scene()
-        preview = ManualImportPreviewFile(
-            path=Path("/whisparr/scenes/test/scene.mp4"),
-            folderName="test",
-            size=1000,
-            quality=None,
-        )
-        iface, _ = _make_interface(rename=False)
-        iface.whisparr_scene = ws
-        iface._get_matching_preview_files = MagicMock(return_value=[preview])
-        iface._execute_manual_import = MagicMock()
-        iface._queue_command = MagicMock()
-
-        iface.import_stash_file()
-
-        iface._queue_command.assert_called_once_with("RefreshMovie")
-
-    def test_skips_import_when_no_matches(self):
-        ws = _make_whisparr_scene()
-        iface, _ = _make_interface()
-        iface.whisparr_scene = ws
-        iface._get_matching_preview_files = MagicMock(return_value=[])
-        iface._execute_manual_import = MagicMock()
-        iface._queue_command = MagicMock()
-
-        iface.import_stash_file()
-
-        iface._execute_manual_import.assert_not_called()
-        iface._queue_command.assert_not_called()
-
-    def test_imports_all_matched_files(self):
-        """import_stash_file calls _execute_manual_import for each matched preview."""
-        ws = _make_whisparr_scene()
-        previews = [
-            ManualImportPreviewFile(path=Path("/w/p1.mp4"), folderName="d", size=1000, quality=None),
-            ManualImportPreviewFile(path=Path("/w/p2.mp4"), folderName="d", size=1000, quality=None),
-        ]
-        iface, _ = _make_interface(rename=False)
-        iface.whisparr_scene = ws
-        iface._get_matching_preview_files = MagicMock(return_value=previews)
-        iface._execute_manual_import = MagicMock()
-        iface._queue_command = MagicMock()
-
-        iface.import_stash_file()
-
-        assert iface._execute_manual_import.call_count == 2
-        iface._queue_command.assert_called_once()
 
 
 class TestQueueCommandErrorLogging:

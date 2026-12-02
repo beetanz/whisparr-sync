@@ -38,6 +38,9 @@ class PluginConfig(BaseModel):
     DRY_RUN: bool = False
     # Inter-scene delay in bulk mode to avoid hammering APIs (I3)
     BULK_DELAY_SECONDS: float = 0.1
+    # How long to wait for Whisparr ManualImport / RenameFiles commands to finish
+    COMMAND_TIMEOUT: float = Field(default=300, gt=0)
+    COMMAND_POLL_INTERVAL: float = Field(default=2, gt=0)
 
     # Logging
     LOG_LEVEL: str = "INFO"

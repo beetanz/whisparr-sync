@@ -37,7 +37,7 @@ settings:
 
   WHISPARR_RENAME:
     displayName: Enable Whisparr Rename
-    description: Rename files using Whisparr conventions
+    description: After import, rename the scene's files to match Whisparr's naming settings
     type: BOOLEAN
 
   QUALITY_PROFILE:
@@ -73,6 +73,11 @@ settings:
   BULK_DELAY_SECONDS:
     displayName: Bulk Delay (seconds)
     description: Pause between scenes during Sync All Scenes, to avoid overloading Whisparr. Default 0.1.
+    type: NUMBER
+
+  COMMAND_TIMEOUT:
+    displayName: Command Timeout (seconds)
+    description: How long to wait for Whisparr to finish importing or renaming a scene before giving up. Default 300.
     type: NUMBER
 
   # =========================

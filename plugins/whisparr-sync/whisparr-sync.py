@@ -167,13 +167,38 @@ class ManualImportCommand(Command):
 
 class CommandResponse(RetrievedModel):
     id: int
+    name: str = ""
     result: str = "unknown"
     status: str = "queued"
+    message: Optional[str] = None
+    exception: Optional[str] = None
+
+
+# Terminal CommandStatus values other than "completed" (Whisparr serialises
+# the enum as camelCase strings).
+COMMAND_FAILED_STATUSES = frozenset({"failed", "aborted", "cancelled", "orphaned"})
 
 
 class RenameCommand(Command):
+    # Whisparr's RenameFilesCommand takes a single movieId and the IDs of the
+    # movie files to rename. Sending movieIds (as before) leaves Files null and
+    # renames nothing.
     name: str = "RenameFiles"
-    movieIds: List[int]
+    movieId: int
+    files: List[int]
+
+
+class MovieFile(RetrievedModel):
+    id: int
+    movieId: int
+    path: Optional[str] = None
+
+
+class RenamePreview(RetrievedModel):
+    movieId: int
+    movieFileId: int
+    existingPath: str = ""
+    newPath: str = ""
 
 
 class RefreshMovieCommand(Command):
@@ -539,15 +564,136 @@ class WhisparrInterface:
         return any(files_moved)
 
     def import_stash_file(self) -> None:
+        """Import matched files, wait for the import, then rename if enabled.
+
+        Rename runs even when there was nothing new to import, so a rename that
+        failed on an earlier run is retried. It only touches files Whisparr's
+        own rename preview says need renaming.
+        """
         matched_previews = self._get_matching_preview_files()
-        if not matched_previews:
-            return
-        for preview in matched_previews:
-            self._execute_manual_import(preview)
+        if matched_previews:
+            command = self._execute_manual_import(matched_previews)
+            self._wait_for_command(command, "ManualImport")
+            movie_files = self._get_movie_files()
+            if not movie_files:
+                raise ManualImportError(
+                    f"ManualImport completed but Whisparr has no files for "
+                    f"movie {self.whisparr_scene.id}; check Whisparr's logs"
+                )
+            logger.info(
+                "Import complete: Whisparr has %d file(s) for movie %s",
+                len(movie_files),
+                self.whisparr_scene.id,
+            )
         if self.rename:
-            self._queue_command("RenameFiles")
-        else:
+            self.rename_files()
+        elif matched_previews:
             self._queue_command("RefreshMovie")
+
+    def rename_files(self) -> None:
+        """Rename this movie's files that don't match Whisparr's naming rules."""
+        assert self.whisparr_scene is not None
+        pending = self._get_rename_previews()
+        if not pending:
+            logger.info("Files already match Whisparr naming; nothing to rename")
+            return
+        file_ids = sorted({p.movieFileId for p in pending})
+        command = self._post_command(
+            RenameCommand(movieId=self.whisparr_scene.id, files=file_ids)
+        )
+        self._wait_for_command(command, "RenameFiles")
+
+        # The rename service logs per-file failures without failing the
+        # command, so check the preview again.
+        still_pending = {p.movieFileId for p in self._get_rename_previews()}
+        for p in pending:
+            if p.movieFileId in still_pending:
+                logger.warning(
+                    "Not renamed (check Whisparr's logs): %s -> %s",
+                    p.existingPath,
+                    p.newPath,
+                )
+            else:
+                logger.info("Renamed %s -> %s", p.existingPath, p.newPath)
+        if still_pending:
+            raise WhisparrError(
+                f"{len(still_pending)} of {len(file_ids)} file(s) were not renamed"
+            )
+
+    def _get_movie_files(self) -> List[MovieFile]:
+        assert self.whisparr_scene is not None
+        _status, files = self.http_json(
+            method="GET",
+            url=f"{self.url}/api/v3/moviefile",
+            api_key=self.key,
+            params={"movieId": self.whisparr_scene.id},
+            response_model=MovieFile,
+            response_is_list=True,
+        )
+        if not isinstance(files, list):
+            raise WhisparrError(f"Unexpected moviefile response: {files}")
+        return files
+
+    def _get_rename_previews(self) -> List[RenamePreview]:
+        assert self.whisparr_scene is not None
+        _status, previews = self.http_json(
+            method="GET",
+            url=f"{self.url}/api/v3/rename",
+            api_key=self.key,
+            params={"movieId": self.whisparr_scene.id},
+            response_model=RenamePreview,
+            response_is_list=True,
+        )
+        if not isinstance(previews, list):
+            raise WhisparrError(f"Unexpected rename preview response: {previews}")
+        return previews
+
+    def _post_command(self, command: Command) -> CommandResponse:
+        status, resp = self.http_json(
+            method="POST",
+            url=f"{self.url}/api/v3/command",
+            api_key=self.key,
+            body=command,
+            response_model=CommandResponse,
+        )
+        if status not in (200, 201) or not isinstance(resp, CommandResponse):
+            raise WhisparrError(f"{command.name} command was not accepted: {resp}")
+        logger.info("%s command queued (id %s)", command.name, resp.id)
+        return resp
+
+    def _wait_for_command(self, command: CommandResponse, name: str) -> CommandResponse:
+        """Poll a queued command until it finishes. HTTP 201 only means queued."""
+        timeout = float(self.config.COMMAND_TIMEOUT)
+        interval = float(self.config.COMMAND_POLL_INTERVAL)
+        deadline = time.monotonic() + timeout
+        current = command
+        while True:
+            status = current.status.lower()
+            if status == "completed":
+                logger.info("%s command %s completed", name, current.id)
+                return current
+            if status in COMMAND_FAILED_STATUSES:
+                detail = current.exception or current.message or ""
+                raise WhisparrError(
+                    f"{name} command {current.id} {status}: {detail}".rstrip(": ")
+                )
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for {name} command "
+                    f"{current.id} (last status: {status}); it may still finish "
+                    f"in Whisparr"
+                )
+            time.sleep(interval)
+            _status, current = self.http_json(
+                method="GET",
+                url=f"{self.url}/api/v3/command/{command.id}",
+                api_key=self.key,
+                response_model=CommandResponse,
+            )
+            if not isinstance(current, CommandResponse):
+                raise WhisparrError(
+                    f"Unexpected response polling {name} command {command.id}: {current}"
+                )
 
     def _get_manual_import_preview(self) -> List[ManualImportPreviewFile]:
         assert self.whisparr_scene is not None
@@ -581,7 +727,10 @@ class WhisparrInterface:
             logger.info("All files already imported to Whisparr")
         return matched
 
-    def _execute_manual_import(self, preview_file: ManualImportPreviewFile) -> None:
+    def _execute_manual_import(
+        self, preview_files: List[ManualImportPreviewFile]
+    ) -> CommandResponse:
+        """Queue one ManualImport command for all matched files."""
         assert self.whisparr_scene is not None
         command = ManualImportCommand(
             files=[
@@ -591,24 +740,23 @@ class WhisparrInterface:
                     movieId=self.whisparr_scene.id,
                     quality=preview_file.quality,
                 )
+                for preview_file in preview_files
             ]
         )
-        status, resp = self.http_json(
-            method="POST",
-            url=f"{self.url}/api/v3/command",
-            api_key=self.key,
-            body=command,
-        )
-        if status not in (200, 201):
-            raise ManualImportError(f"Manual import command failed: {resp}")
-        logger.info("Manual import executed successfully for %s", preview_file.path)
+        try:
+            resp = self._post_command(command)
+        except WhisparrError as e:
+            raise ManualImportError(f"Manual import command failed: {e}") from e
+        for preview_file in preview_files:
+            logger.info("Queued import of %s", truncate_path(preview_file.path))
+        return resp
 
     def _queue_command(self, commandname: str = "RefreshMovie") -> None:
+        """Fire-and-forget RefreshMovie. Failures are logged, not raised."""
+        if commandname != "RefreshMovie":
+            raise ValueError(f"Unsupported command for _queue_command: {commandname}")
         try:
-            if commandname == "RefreshMovie":
-                command = RefreshMovieCommand(movieIds=[self.whisparr_scene.id])
-            if commandname == "RenameFiles":
-                command = RenameCommand(movieIds=[self.whisparr_scene.id])
+            command = RefreshMovieCommand(movieIds=[self.whisparr_scene.id])
             status, resp = self.http_json(
                 method="POST",
                 url=f"{self.url}/api/v3/command",

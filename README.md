@@ -65,13 +65,15 @@ Manual Installation:
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
 | `MOVE_FILES` | When `true`, files are moved to the Whisparr directory instead of just checked. | `False` |
-| `WHISPARR_RENAME` | When `true`, imported files are queued for renaming. | `True` |
+| `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
 | `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
 | `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. If not set, or not found in Whisparr, the plugin uses the **first available root folder**. | `None` |
 | `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
 | `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. In the Stash UI, a comma-separated list or a JSON array. | `[]` |
 | `PATH_MAPPING` | Whisparr path prefix → Stash path prefix, for setups where Stash and Whisparr see the same files at different paths (e.g. separate containers). See [Mappings](#mappings). | `{}` |
 | `DRY_RUN` | Log what would happen without creating movies in Whisparr, moving files or importing. Read-only Whisparr lookups still run. | `False` |
+| `COMMAND_TIMEOUT` | Seconds to wait for Whisparr to finish an import or rename command before marking the scene `Failed`. The command may still finish in Whisparr. | `300` |
+| `COMMAND_POLL_INTERVAL` | Seconds between status checks while waiting for a command. | `2` |
 | `BULK_DELAY_SECONDS` | Pause between scenes during **Sync All Scenes**, to avoid overloading Whisparr. `0` disables it. | `0.1` |
 | `MAX_LOG_BODY` | Maximum length of JSON preview when logging HTTP requests/responses. | `1000` |
 | `MAX_PATH_LENGTH` | Maximum length for displaying file paths in logs. | `100` |
@@ -157,8 +159,9 @@ Re-running the task **resumes**: scenes already recorded as `Success` in `bulk_r
 5. Creates the movie in Whisparr if it does not exist.
 6. Processes all files in the scene:
     - Moves files if needed
-    - Imports files into Whisparr
-    - Optionally queues a rename operation
+    - Imports matching files into Whisparr in one `ManualImport` command and waits for it to finish
+    - Checks Whisparr registered the files
+7. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards.
 
 ---
 ## Workflow Example
@@ -182,7 +185,7 @@ flowchart TD
     K -- No --> M[Skip File]
     J --> N{WHISPARR_RENAME Enabled?}
     L --> N
-    N -- Yes --> O[Queue File for Rename]
+    N -- Yes --> O[Rename Files Flagged by Whisparr Rename Preview]
     N -- No --> P[File Processing Done]
     M --> P
     O --> P
