@@ -67,7 +67,7 @@ Manual Installation:
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
 | `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
-| `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
+| `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Requires **Rename Scenes** to be enabled in Whisparr (Settings → Media Management); without it Whisparr reports nothing to rename. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
 | `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
 | `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. Must be an existing Whisparr root folder. If not set, the plugin uses the **first available root folder**. | `None` |
 | `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
@@ -174,13 +174,14 @@ Combine either with `DRY_RUN` to preview first. Dry-run rows are recorded as `Dr
 3. Fetches the scene from Stash and checks for ignored tags.
 4. Checks if the movie already exists in Whisparr.
 5. Creates the movie in Whisparr if it does not exist.
-6. Picks Stash's primary file and asks Whisparr what files the scene already has:
+6. Waits for any Whisparr command already running for the scene (e.g. the refresh Whisparr starts when a scene is added) so its disk scan can't race the import.
+7. Picks Stash's primary file and asks Whisparr what files the scene already has:
     - Whisparr already has this file → nothing to import.
     - Whisparr has a different file → `Conflict`, stop.
     - File outside Whisparr's scene folder → move it (`MOVE_FILES`, never overwriting) or report `NeedsMove`.
-7. Imports the file with one `ManualImport` command, matched to Whisparr's import preview by full path (after `PATH_MAPPING`), and waits for the command to finish.
-8. Checks Whisparr now holds exactly that file.
-9. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards. This also runs when the file was already imported, so a failed rename is retried.
+8. Imports the file with one `ManualImport` command, matched to Whisparr's import preview by full path (after `PATH_MAPPING`), and waits for the command to finish.
+9. Checks Whisparr now holds exactly that file.
+10. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards. This also runs when the file was already imported, so a failed rename is retried.
 
 ---
 ## Workflow Example
@@ -220,6 +221,29 @@ flowchart TD
 - **Ignored tags:** Scenes with any ignored tag are skipped; check the logs to see which tag triggered the skip.  
 - **File move failures:** If `MOVE_FILES=True` and files cannot be moved, check for cross-drive restrictions or permissions.  
 - **Unexpected HTTP errors:** Check the logs for the exact response from Whisparr.
+- **Rename does nothing:** Enable **Rename Scenes** in Whisparr (Settings → Media Management).
+- **Timed out waiting for Whisparr:** another command for the scene (e.g. `RefreshMovie`) ran longer than `COMMAND_TIMEOUT`; the next sync retries.
+
+---
+## Development
+
+Unit tests (no Whisparr needed):
+
+```bash
+pip install -r plugins/whisparr-sync/requirements.txt pytest
+pytest
+```
+
+Live tests run the plugin against a real Whisparr v3 container (CI does this in `.github/workflows/integration.yml`). They delete every scene in that Whisparr, so use a throwaway instance. Needs Docker, ffmpeg and internet access for Whisparr's metadata API:
+
+```bash
+mkdir -p /tmp/wit/config /tmp/wit/data
+cp tests/integration/whisparr-config.xml /tmp/wit/config/config.xml
+docker run -d --name whisparr-it -p 6969:6969 -e PUID=$(id -u) -e PGID=$(id -g) \
+    -v /tmp/wit/config:/config -v /tmp/wit/data:/data ghcr.io/hotio/whisparr:v3
+WHISPARR_IT_URL=http://localhost:6969 WHISPARR_IT_LOCAL_DATA=/tmp/wit/data pytest tests/integration -v
+docker rm -f whisparr-it
+```
 
 ---
 ## Exceptions

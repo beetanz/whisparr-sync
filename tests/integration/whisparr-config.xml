@@ -1,0 +1,12 @@
+<Config>
+  <BindAddress>*</BindAddress>
+  <Port>6969</Port>
+  <!-- Test-only key for a throwaway container; not a secret. -->
+  <ApiKey>0123456789abcdef0123456789abcdef</ApiKey>
+  <AuthenticationMethod>External</AuthenticationMethod>
+  <AuthenticationRequired>DisabledForLocalAddresses</AuthenticationRequired>
+  <Branch>v3</Branch>
+  <LogLevel>debug</LogLevel>
+  <AnalyticsEnabled>False</AnalyticsEnabled>
+  <UpdateMechanism>Docker</UpdateMechanism>
+</Config>

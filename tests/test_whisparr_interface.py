@@ -184,7 +184,17 @@ class TestProcessScene:
         iface.import_file = MagicMock()
         iface.rename_files = MagicMock()
         iface._queue_command = MagicMock()
+        iface._wait_for_movie_idle = MagicMock()
         return iface
+
+    def test_waits_for_whisparr_before_planning(self):
+        iface = self._make_iface()
+        order = []
+        iface._wait_for_movie_idle.side_effect = lambda: order.append("idle")
+        iface.plan_import.side_effect = lambda: order.append("plan") or iface.plan_import.return_value
+        iface.plan_import.return_value = iface.plan_import.return_value
+        iface.process_scene()
+        assert order[:2] == ["idle", "plan"]
 
     def test_refetches_scene_after_create(self):
         iface = self._make_iface()

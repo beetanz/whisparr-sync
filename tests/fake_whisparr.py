@@ -33,6 +33,7 @@ class FakeWhisparr:
         command_statuses: Optional[Dict[str, list]] = None,
         rename_previews: Optional[List[List[dict]]] = None,
         import_effect: Optional[Callable[["FakeWhisparr", dict], None]] = None,
+        background: Optional[List[dict]] = None,
     ):
         self.movie_files = list(movie_files or [])
         self.previews = list(previews or [])
@@ -40,6 +41,11 @@ class FakeWhisparr:
         self.command_statuses = command_statuses or {}
         self.rename_previews = rename_previews if rename_previews is not None else [[]]
         self.import_effect = import_effect or FakeWhisparr.register_imported_files
+        # Whisparr's own commands (e.g. RefreshMovie after add) listed by
+        # GET /api/v3/command. Each dict: {"name", "body", "statuses": [...]}
+        # where statuses are returned on successive list calls.
+        self.background = list(background or [])
+        self._list_calls = 0
         self.calls: list = []
         self.commands: Dict[int, tuple] = {}
         self._poll_index: Dict[int, int] = {}
@@ -104,6 +110,14 @@ class FakeWhisparr:
                 self._applied.add(cid)
                 self.import_effect(self, cbody)
             return 200, build(data)
+
+        if method == "GET" and path == "/api/v3/command":
+            out = []
+            for i, bg in enumerate(self.background):
+                st = bg["statuses"][min(self._list_calls, len(bg["statuses"]) - 1)]
+                out.append({"id": 900 + i, "name": bg["name"], "status": st, "body": bg.get("body", {})})
+            self._list_calls += 1
+            return 200, out
 
         if method == "GET" and path == "/api/v3/moviefile":
             return 200, build(self.movie_files)

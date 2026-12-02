@@ -234,7 +234,8 @@ class TestPreexistingFiles:
 
     def test_multiple_existing_movie_files_is_conflict(self, env):
         a = env.file(env.movie / "a.mp4")
-        fake = FakeWhisparr(movie_files=[env.movie_file(a, fid=1), env.movie_file(a, fid=2)])
+        b = env.file(env.movie / "b.mp4")
+        fake = FakeWhisparr(movie_files=[env.movie_file(a, fid=1), env.movie_file(b, fid=2)])
         with pytest.raises(ImportConflictError, match="2 files"):
             env.iface(fake, [a]).plan_import()
 
@@ -455,3 +456,89 @@ class TestSceneResults:
         p = tmp_path / "bulk_results.csv"
         p.write_text("scene_id,result\n1,Success\n2,NeedsMove\n3,Conflict\n4,NoFiles\n5,Failed\n6,DryRun\n")
         assert _load_already_processed(p) == {1}
+
+
+# ===========================================================================
+# Behaviour found against live Whisparr 3.6.5 (eros)
+# ===========================================================================
+def command_list_calls(fake):
+    return sum(1 for c in fake.calls if c[0] == "GET" and c[1] == "/api/v3/command")
+
+
+class TestLiveFindings:
+    def test_waits_for_whisparr_refresh_before_moving(self, env):
+        """Adding a scene starts RefreshMovie (with a disk scan); moving the
+        file during it double-registered the file on a live instance."""
+        src = env.file(env.stash / "a.mp4")
+        target = env.movie / "a.mp4"
+        moved_while_busy = []
+        fake = FakeWhisparr(
+            previews=[env.preview(target)],
+            background=[{"name": "RefreshMovie", "body": {"movieIds": [MOVIE_ID]},
+                         "statuses": ["started", "started", "completed"]}],
+        )
+        iface = env.iface(fake, [src])
+        real_move = __import__("whisparr_sync").safe_move
+        def spy(a, b):
+            moved_while_busy.append(fake._list_calls < 3)
+            real_move(a, b)
+        with patch("whisparr_sync.safe_move", side_effect=spy):
+            iface.process_scene()
+        assert moved_while_busy == [False]
+        assert command_list_calls(fake) == 3
+
+    def test_unrelated_busy_commands_do_not_block(self, env):
+        src = env.file(env.movie / "a.mp4")
+        fake = FakeWhisparr(
+            previews=[env.preview(src)],
+            background=[{"name": "RefreshMovie", "body": {"movieIds": [999]}, "statuses": ["started"]},
+                        {"name": "RssSync", "body": {}, "statuses": ["started"]}],
+        )
+        env.iface(fake, [src], move=False).process_scene()
+        assert command_list_calls(fake) == 1
+
+    def test_idle_wait_times_out(self, env):
+        src = env.file(env.movie / "a.mp4")
+        fake = FakeWhisparr(background=[{"name": "RefreshMovie", "body": {"movieIds": [MOVIE_ID]},
+                                         "statuses": ["started"]}])
+        iface = env.iface(fake, [src], move=False)
+        clock = iter([0.0, 1.0, 10.0])
+        with patch("whisparr_sync.time.monotonic", side_effect=lambda: next(clock)):
+            with pytest.raises(WhisparrError, match="RefreshMovie#900"):
+                iface.process_scene()
+        assert fake.posted("ManualImport") == []
+
+    def test_duplicate_records_for_same_path_are_one_file(self, env):
+        """Live Whisparr returned two moviefile rows for one path after a race."""
+        src = env.file(env.movie / "a.mp4")
+        fake = FakeWhisparr(movie_files=[env.movie_file(src, fid=1), env.movie_file(src, fid=2)])
+        plan = env.iface(fake, [src]).plan_import()
+        assert plan.action == "already_imported"
+
+    def test_duplicate_records_after_import_still_verify(self, env):
+        src = env.file(env.movie / "a.mp4")
+        def twice(f, body):
+            FakeWhisparr.register_imported_files(f, body)
+            FakeWhisparr.register_imported_files(f, body)
+        fake = FakeWhisparr(previews=[env.preview(src)], import_effect=twice)
+        env.iface(fake, [src], move=False).process_scene()
+
+    def test_already_registered_by_whisparr_scan_is_verified_not_assumed(self, env):
+        """File not offered because Whisparr's own scan registered exactly it."""
+        src = env.file(env.movie / "a.mp4")
+        fake = FakeWhisparr(previews=[])
+        iface = env.iface(fake, [src], move=False)
+        plan = iface.plan_import()
+        fake.movie_files.append(env.movie_file(src))  # scan lands between plan and import
+        iface.import_file(plan)
+        assert fake.posted("ManualImport") == []
+
+    def test_not_offered_and_registered_elsewhere_still_fails(self, env):
+        src = env.file(env.movie / "a.mp4")
+        other = env.file(env.movie / "b.mp4")
+        fake = FakeWhisparr(previews=[])
+        iface = env.iface(fake, [src], move=False)
+        plan = iface.plan_import()
+        fake.movie_files.append(env.movie_file(other))
+        with pytest.raises(ManualImportError, match="did not offer"):
+            iface.import_file(plan)

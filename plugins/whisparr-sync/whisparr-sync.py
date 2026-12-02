@@ -484,6 +484,7 @@ class WhisparrInterface:
                     f"Created '{self.stash_scene.title}' but Whisparr did not return it"
                 )
 
+        self._wait_for_movie_idle()
         plan = self.plan_import()
         if self.dry_run:
             self._log_plan(plan)
@@ -612,7 +613,7 @@ class WhisparrInterface:
         assert self.whisparr_scene is not None
         primary = self._primary_file()
 
-        existing = self._get_movie_files()
+        existing = self._distinct_movie_files()
         if len(existing) > 1:
             raise ImportConflictError(
                 f"Whisparr has {len(existing)} files for movie "
@@ -681,15 +682,23 @@ class WhisparrInterface:
         if plan.source is not None:
             safe_move(plan.source, plan.target)
         preview = self._find_preview(plan.target)
-        command = self._execute_manual_import([preview])
-        self._wait_for_command(command, "ManualImport")
+        if preview is None:
+            logger.info("Whisparr already registered %s (its own scan)", plan.target)
+        else:
+            command = self._execute_manual_import([preview])
+            self._wait_for_command(command, "ManualImport")
         self._verify_import(plan.target, preview)
 
-    def _find_preview(self, target: Path) -> ManualImportPreviewFile:
+    def _find_preview(self, target: Path) -> Optional[ManualImportPreviewFile]:
+        """The import candidate for `target`, or None if Whisparr already
+        holds exactly that file (verified, not assumed)."""
         expected = normalize_path(target)
         previews = self._get_manual_import_preview()
         matches = [p for p in previews if self._to_local(p.path) == expected]
         if not matches:
+            registered = [self._to_local(f.path or "") for f in self._distinct_movie_files()]
+            if registered == [expected]:
+                return None
             raise ManualImportError(
                 f"Whisparr did not offer {expected} for import (scanned "
                 f"{self.whisparr_scene.path}; {len(previews)} candidate(s)). "
@@ -708,8 +717,10 @@ class WhisparrInterface:
             raise ManualImportError(f"Whisparr rejected {expected}: {reasons}")
         return preview
 
-    def _verify_import(self, target: Path, preview: ManualImportPreviewFile) -> None:
-        files = self._get_movie_files()
+    def _verify_import(
+        self, target: Path, preview: Optional[ManualImportPreviewFile]
+    ) -> None:
+        files = self._distinct_movie_files()
         expected = normalize_path(target)
         if len(files) != 1:
             raise ManualImportError(
@@ -721,7 +732,12 @@ class WhisparrInterface:
             raise ManualImportError(
                 f"Whisparr registered {files[0].path}, expected {expected}"
             )
-        if files[0].size is not None and preview.size and files[0].size != preview.size:
+        if (
+            preview is not None
+            and files[0].size is not None
+            and preview.size
+            and files[0].size != preview.size
+        ):
             raise ManualImportError(
                 f"Imported file size {files[0].size} != expected {preview.size}"
             )
@@ -756,6 +772,60 @@ class WhisparrInterface:
             raise WhisparrError(
                 f"{len(still_pending)} of {len(file_ids)} file(s) were not renamed"
             )
+
+    def _distinct_movie_files(self) -> List[MovieFile]:
+        """Movie files, one per distinct path.
+
+        Whisparr can register the same path twice when its own disk scan
+        races an import; those rows are the same file, not a conflict.
+        """
+        seen: Dict[str, MovieFile] = {}
+        for f in self._get_movie_files():
+            key = self._to_local(f.path or "")
+            if key in seen:
+                logger.warning(
+                    "Whisparr has duplicate records (ids %s, %s) for %s",
+                    seen[key].id, f.id, f.path,
+                )
+                continue
+            seen[key] = f
+        return list(seen.values())
+
+    def _wait_for_movie_idle(self) -> None:
+        """Wait until no queued/started Whisparr command targets this movie.
+
+        Adding a scene makes Whisparr run RefreshMovie (including a disk
+        scan) in the background. Moving or importing during that scan can
+        double-register the file, so let it finish first.
+        """
+        assert self.whisparr_scene is not None
+        movie_id = self.whisparr_scene.id
+        timeout = float(self.config.COMMAND_TIMEOUT)
+        interval = float(self.config.COMMAND_POLL_INTERVAL)
+        deadline = time.monotonic() + timeout
+        while True:
+            _status, commands = self.http_json(
+                method="GET", url=f"{self.url}/api/v3/command", api_key=self.key
+            )
+            busy = []
+            for c in commands if isinstance(commands, list) else []:
+                if str(c.get("status", "")).lower() not in ("queued", "started"):
+                    continue
+                body = c.get("body") or {}
+                ids = list(body.get("movieIds") or [])
+                if body.get("movieId") is not None:
+                    ids.append(body["movieId"])
+                if movie_id in ids:
+                    busy.append(f"{c.get('name')}#{c.get('id')}")
+            if not busy:
+                return
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for Whisparr to "
+                    f"finish {', '.join(busy)} for movie {movie_id}"
+                )
+            logger.info("Waiting for Whisparr: %s", ", ".join(busy))
+            time.sleep(interval)
 
     def _get_movie_files(self) -> List[MovieFile]:
         assert self.whisparr_scene is not None

@@ -1,0 +1,90 @@
+name: Live Whisparr
+
+# Runs tests/integration against a real Whisparr v3 container.
+# PRs and pushes use a pinned image so results are reproducible; the weekly
+# run uses the floating v3 tag to catch upstream API changes early.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Whisparr image to test against
+        required: false
+        default: ghcr.io/hotio/whisparr:v3
+
+permissions:
+  contents: read
+
+env:
+  PINNED_IMAGE: ghcr.io/hotio/whisparr:v3@sha256:e880af0a0abd3b7346fef5cdb1b0e9f13639b20ab2edd1f05ae576fb6df922d4
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: plugins/whisparr-sync/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg
+          python -m pip install --upgrade pip
+          pip install -r plugins/whisparr-sync/requirements.txt pytest
+
+      - name: Choose image
+        id: image
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.image }}" ]; then
+            echo "ref=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "ref=ghcr.io/hotio/whisparr:v3" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$PINNED_IMAGE" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start Whisparr
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          WIT="$RUNNER_TEMP/wit"
+          mkdir -p "$WIT/config" "$WIT/data"
+          cp tests/integration/whisparr-config.xml "$WIT/config/config.xml"
+          docker run -d --name whisparr-it -p 6969:6969 \
+            -e PUID="$(id -u)" -e PGID="$(id -g)" -e TZ=Etc/UTC \
+            -v "$WIT/config:/config" -v "$WIT/data:/data" \
+            "$IMAGE"
+          for i in $(seq 1 90); do
+            if curl -fsS -H "X-Api-Key: 0123456789abcdef0123456789abcdef" \
+                http://localhost:6969/api/v3/system/status; then
+              echo; exit 0
+            fi
+            sleep 2
+          done
+          echo "Whisparr did not start" >&2
+          exit 1
+
+      - name: Run live tests
+        env:
+          WHISPARR_IT_URL: http://localhost:6969
+          WHISPARR_IT_LOCAL_DATA: ${{ runner.temp }}/wit/data
+        run: pytest tests/integration -v -rs
+
+      - name: Whisparr logs
+        if: failure()
+        run: docker logs whisparr-it 2>&1 | tail -n 400
+
+      - name: Stop Whisparr
+        if: always()
+        run: docker rm -f whisparr-it || true

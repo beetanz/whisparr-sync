@@ -39,3 +39,6 @@ build-backend = "poetry.core.masonry.api"
 package-mode = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: needs a live Whisparr (set WHISPARR_IT_URL); skipped otherwise",
+]
