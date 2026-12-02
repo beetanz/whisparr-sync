@@ -827,7 +827,7 @@ def main(
                 bulk_processor(config=config)
             else:
                 stash_log.error("No Scene ID and not bulk, exiting")
-                return
+            return
         process_single_scene(config=config, scene_id=scene_id)
 
 
