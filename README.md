@@ -29,7 +29,15 @@ Automated management of scene files, including:
 ---
 ## Installation
 
-Add this repository to your sources in whisparr. Configure from toml or GUI. 
+In Stash, go to `Settings → Plugins → Available Plugins → Add Source` and add:
+
+```
+https://beetanz.github.io/whisparr-sync/index.yml
+```
+
+Then install **Whisparr Sync** and configure it from `config.toml` or the plugin settings UI.
+
+The index is built by `build_site.sh` and published to GitHub Pages by `.github/workflows/deploy.yml` on every push to `main` that touches `plugins/`.
 
 
 
