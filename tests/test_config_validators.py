@@ -98,6 +98,24 @@ class TestNormalizePaths:
         cfg = PluginConfig(**{**BASE, "LOG_FILE_LOCATION": "~/logs"})
         assert "~" not in str(cfg.LOG_FILE_LOCATION)
 
+    @pytest.mark.parametrize("value", ["", None])
+    def test_empty_log_location_uses_default(self, value):
+        from pathlib import Path
+        cfg = PluginConfig(**{**BASE, "LOG_FILE_LOCATION": value})
+        assert cfg.LOG_FILE_LOCATION == Path("./logs").resolve()
+
+
+class TestShippedConfig:
+    def test_shipped_config_toml_validates(self):
+        """The config.toml shipped with the plugin must load once a key is set."""
+        from pathlib import Path
+        from config import load_from_toml
+        toml_path = Path(__file__).parent.parent / "plugins" / "whisparr-sync" / "config.toml"
+        data = load_from_toml(str(toml_path))
+        assert data, "config.toml not found or empty"
+        cfg = PluginConfig(**{**data, "WHISPARR_KEY": "abc123"})
+        assert cfg.WHISPARR_URL == "http://localhost:6969"
+
 
 class TestNewConfigFields:
     def test_dry_run_defaults_false(self):

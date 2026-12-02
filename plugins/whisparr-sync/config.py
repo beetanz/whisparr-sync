@@ -76,11 +76,19 @@ class PluginConfig(BaseModel):
                 return [t.strip() for t in v.split(",") if t.strip()]
         return list(v)
 
-    @field_validator("LOG_FILE_LOCATION", "ROOT_FOLDER", mode="before")
+    @field_validator("ROOT_FOLDER", mode="before")
     @classmethod
     def normalize_paths(cls, v):
         if v in ("", None):
             return None
+        return Path(v).expanduser().resolve()
+
+    @field_validator("LOG_FILE_LOCATION", mode="before")
+    @classmethod
+    def normalize_log_location(cls, v):
+        # Empty means "use the default"; LOG_FILE_LOCATION is not optional.
+        if v in ("", None):
+            v = "./logs"
         return Path(v).expanduser().resolve()
 
     @field_validator("WHISPARR_KEY", mode="before")
