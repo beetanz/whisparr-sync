@@ -58,3 +58,15 @@ def test_config_failure_exits_early():
         main(scene_id=1)
     bulk_proc.assert_not_called()
     single.assert_not_called()
+
+
+def test_bulk_fresh_mode_passes_fresh(run_main):
+    bulk_proc, single = run_main({"args": {"mode": "bulk_fresh"}})
+    bulk_proc.assert_called_once()
+    assert bulk_proc.call_args.kwargs["fresh"] is True
+    single.assert_not_called()
+
+
+def test_bulk_mode_is_not_fresh(run_main):
+    bulk_proc, _ = run_main({"args": {"mode": "bulk"}})
+    assert bulk_proc.call_args.kwargs["fresh"] is False

@@ -60,10 +60,17 @@ class TestGetDefaultRootFolder:
         iface.http_json = MagicMock(return_value=(200, [{"path": "/data/scenes"}, {"path": "/data/movies"}]))
         assert iface.get_default_root_folder() == "/data/movies"
 
-    def test_falls_back_to_first_when_configured_not_found(self):
+    def test_raises_when_configured_root_folder_not_in_whisparr(self):
+        """A configured ROOT_FOLDER Whisparr doesn't have is an error, not a fallback."""
         iface = _make_interface(root_folder="/data/missing")
         iface.http_json = MagicMock(return_value=(200, [{"path": "/data/scenes"}]))
-        assert iface.get_default_root_folder() == "/data/scenes"
+        with pytest.raises(WhisparrError, match="ROOT_FOLDER is '/data/missing'.*not a root folder"):
+            iface.get_default_root_folder()
+
+    def test_trailing_slash_differences_ignored(self):
+        iface = _make_interface(root_folder="/data/movies")
+        iface.http_json = MagicMock(return_value=(200, [{"path": "/data/movies/"}]))
+        assert iface.get_default_root_folder() == "/data/movies/"
 
     def test_raises_when_no_root_folders(self):
         """B3 + empty list: raises WhisparrError rather than returning None."""
@@ -88,12 +95,15 @@ class TestGetDefaultRootFolder:
 
 
 class TestRootFolderTagRouting:
+    ROOTS = (200, [{"path": "/data/scenes"}, {"path": "/data/movies"}])
+
     def test_tag_match_returns_mapped_folder(self):
         """I4: scene tag maps to a specific root folder."""
         iface = _make_interface(
             tags=["movies"],
             root_folder_map={"movies": "/data/movies", "scenes": "/data/scenes"},
         )
+        iface.http_json = MagicMock(return_value=self.ROOTS)
         assert iface.get_default_root_folder() == "/data/movies"
 
     def test_first_matching_tag_wins(self):
@@ -102,7 +112,24 @@ class TestRootFolderTagRouting:
             tags=["scenes", "movies"],
             root_folder_map={"scenes": "/data/scenes", "movies": "/data/movies"},
         )
+        iface.http_json = MagicMock(return_value=self.ROOTS)
         assert iface.get_default_root_folder() == "/data/scenes"
+
+    def test_tag_mapped_to_unknown_root_raises(self):
+        """Invalid mapping fails explicitly instead of routing elsewhere."""
+        iface = _make_interface(
+            tags=["vr"], root_folder_map={"vr": "/data/vr"}, root_folder="/data/scenes"
+        )
+        iface.http_json = MagicMock(return_value=self.ROOTS)
+        with pytest.raises(WhisparrError, match=r"ROOT_FOLDER_MAP\['vr'\] is '/data/vr'"):
+            iface.get_default_root_folder()
+
+    def test_tag_map_takes_priority_over_root_folder(self):
+        iface = _make_interface(
+            tags=["movies"], root_folder_map={"movies": "/data/movies"}, root_folder="/data/scenes"
+        )
+        iface.http_json = MagicMock(return_value=self.ROOTS)
+        assert iface.get_default_root_folder() == "/data/movies"
 
     def test_no_tag_match_falls_through_to_api(self):
         """I4: non-matching tags fall through to normal root folder logic."""
@@ -119,12 +146,12 @@ class TestRootFolderTagRouting:
         iface.http_json = MagicMock(return_value=(200, [{"path": "/data/default"}]))
         assert iface.get_default_root_folder() == "/data/default"
 
-    def test_tag_routing_bypasses_api(self):
-        """I4: when tag matches, http_json is NOT called."""
+    def test_tag_routing_validates_against_api(self):
+        """Tag-mapped roots are checked against Whisparr's root folder list."""
         iface = _make_interface(
             tags=["scenes"],
             root_folder_map={"scenes": "/data/scenes"},
         )
-        iface.http_json = MagicMock()
+        iface.http_json = MagicMock(return_value=self.ROOTS)
         iface.get_default_root_folder()
-        iface.http_json.assert_not_called()
+        iface.http_json.assert_called_once()

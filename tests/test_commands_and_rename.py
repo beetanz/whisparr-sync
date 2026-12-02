@@ -1,4 +1,5 @@
-"""Import, rename and command-polling behaviour against a fake Whisparr API.
+"""Rename and command-polling behaviour against a fake Whisparr API.
+Import planning/safety: see test_import_safety.py.
 
 Payload shapes follow Whisparr's eros branch:
 - RenameFilesCommand: {"name": "RenameFiles", "movieId": int, "files": [movieFileId, ...]}
@@ -22,73 +23,7 @@ from whisparr_sync import (
     WhisparrStatistics,
 )
 
-MOVIE_ID = 42
-URL = "http://whisparr:6969"
-
-
-class FakeWhisparr:
-    """Callable stand-in for http_json that records requests.
-
-    - command_statuses: per command name, the statuses returned by successive
-      polls of GET /api/v3/command/{id} (the POST always returns "queued").
-    - movie_files: returned by GET /moviefile.
-    - rename_previews: a list of responses for successive GET /rename calls
-      (the last one repeats).
-    """
-
-    def __init__(self, command_statuses=None, movie_files=None, rename_previews=None):
-        self.command_statuses = command_statuses or {}
-        self.movie_files = movie_files if movie_files is not None else []
-        self.rename_previews = rename_previews if rename_previews is not None else [[]]
-        self.calls = []
-        self.commands = {}  # id -> (name, body)
-        self._poll_index = {}
-        self._rename_calls = 0
-        self._next_id = 100
-
-    def posted(self, name):
-        return [body for (n, body) in self.commands.values() if n == name]
-
-    def __call__(self, method, url, api_key, body=None, params=None,
-                 response_model=None, response_is_list=False, **kw):
-        if hasattr(body, "model_dump"):
-            body = body.model_dump(exclude_none=True)
-        self.calls.append((method, url.replace(URL, ""), params, body))
-        path = url.replace(URL, "")
-
-        def build(data):
-            if response_model is None:
-                return data
-            if response_is_list:
-                return [response_model(**d) for d in data]
-            return response_model(**data)
-
-        if method == "POST" and path == "/api/v3/command":
-            cid = self._next_id
-            self._next_id += 1
-            self.commands[cid] = (body["name"], body)
-            return 201, build({"id": cid, "name": body["name"], "status": "queued"})
-
-        if method == "GET" and path.startswith("/api/v3/command/"):
-            cid = int(path.rsplit("/", 1)[1])
-            name, _ = self.commands[cid]
-            statuses = self.command_statuses.get(name, ["completed"])
-            i = self._poll_index.get(cid, 0)
-            self._poll_index[cid] = i + 1
-            entry = statuses[min(i, len(statuses) - 1)]
-            data = {"id": cid, "name": name, "status": entry} if isinstance(entry, str) \
-                else {"id": cid, "name": name, **entry}
-            return 200, build(data)
-
-        if method == "GET" and path == "/api/v3/moviefile":
-            return 200, build(self.movie_files)
-
-        if method == "GET" and path == "/api/v3/rename":
-            resp = self.rename_previews[min(self._rename_calls, len(self.rename_previews) - 1)]
-            self._rename_calls += 1
-            return 200, build(resp)
-
-        raise AssertionError(f"Unexpected request {method} {path}")
+from tests.fake_whisparr import MOVIE_ID, URL, FakeWhisparr
 
 
 def _preview(name):
@@ -258,77 +193,20 @@ class TestPostCommand:
             iface._post_command(RefreshMovieCommand(movieIds=[1]))
 
 
-# ---------------------------------------------------------------------------
-# Import flow
-# ---------------------------------------------------------------------------
-class TestImportFlow:
-    def _iface(self, fake, previews, rename=True):
-        iface = _make_interface(fake, rename=rename)
-        iface._get_matching_preview_files = MagicMock(return_value=previews)
-        return iface
-
-    def test_single_manual_import_command_for_all_files(self):
-        fake = FakeWhisparr(movie_files=[{"id": 1, "movieId": MOVIE_ID}, {"id": 2, "movieId": MOVIE_ID}])
-        iface = self._iface(fake, [_preview("a.mp4"), _preview("b.mp4")], rename=False)
-        iface.import_stash_file()
-        [body] = fake.posted("ManualImport")
-        assert [f["path"] for f in body["files"]] == [
-            "/whisparr/scenes/test/a.mp4", "/whisparr/scenes/test/b.mp4"
-        ]
-        assert all(f["movieId"] == MOVIE_ID for f in body["files"])
-
-    def test_rename_waits_for_import_to_complete(self):
-        fake = FakeWhisparr(
-            command_statuses={"ManualImport": ["started", "completed"]},
-            movie_files=[{"id": 7, "movieId": MOVIE_ID}],
-            rename_previews=[[_rename_entry(7, "a", "A")], []],
-        )
-        self._iface(fake, [_preview("a.mp4")]).import_stash_file()
-
-        paths = [c[1] for c in fake.calls]
-        import_done = max(i for i, c in enumerate(fake.calls)
-                          if c[1] == "/api/v3/command/100")
-        first_rename_query = paths.index("/api/v3/rename")
-        assert import_done < first_rename_query
-        assert fake.posted("RenameFiles")[0]["files"] == [7]
-
-    def test_failed_import_raises_and_skips_rename(self):
-        fake = FakeWhisparr(command_statuses={"ManualImport": ["failed"]})
-        iface = self._iface(fake, [_preview("a.mp4")])
-        with pytest.raises(WhisparrError, match="ManualImport command .* failed"):
-            iface.import_stash_file()
-        assert fake.posted("RenameFiles") == []
-        assert "/api/v3/rename" not in [c[1] for c in fake.calls]
-
-    def test_completed_import_with_no_files_raises(self):
-        fake = FakeWhisparr(movie_files=[])
-        iface = self._iface(fake, [_preview("a.mp4")])
-        with pytest.raises(ManualImportError, match="no files for movie 42"):
-            iface.import_stash_file()
-
-    def test_rename_disabled_queues_refresh_instead(self):
-        fake = FakeWhisparr(movie_files=[{"id": 7, "movieId": MOVIE_ID}])
-        self._iface(fake, [_preview("a.mp4")], rename=False).import_stash_file()
-        assert fake.posted("RenameFiles") == []
-        assert len(fake.posted("RefreshMovie")) == 1
-        assert "/api/v3/rename" not in [c[1] for c in fake.calls]
-
-    def test_nothing_to_import_still_retries_pending_renames(self):
-        fake = FakeWhisparr(rename_previews=[[_rename_entry(7, "a", "A")], []])
-        self._iface(fake, []).import_stash_file()
-        assert fake.posted("ManualImport") == []
-        assert fake.posted("RenameFiles")[0]["files"] == [7]
-
-    def test_nothing_to_import_and_rename_disabled_does_nothing(self):
-        fake = FakeWhisparr()
-        self._iface(fake, [], rename=False).import_stash_file()
-        assert fake.calls == []
-
+class TestExecuteManualImport:
     def test_manual_import_post_rejected_raises_manual_import_error(self):
         http = MagicMock(return_value=(201, "not a command"))
         iface = _make_interface(http)
         with pytest.raises(ManualImportError, match="Manual import command failed"):
             iface._execute_manual_import([_preview("a.mp4")])
+
+    def test_one_command_carries_given_files(self):
+        fake = FakeWhisparr()
+        iface = _make_interface(fake)
+        iface._execute_manual_import([_preview("a.mp4")])
+        [body] = fake.posted("ManualImport")
+        assert [f["path"] for f in body["files"]] == ["/whisparr/scenes/test/a.mp4"]
+        assert body["files"][0]["movieId"] == MOVIE_ID
 
 
 class TestQueueCommandGuard:

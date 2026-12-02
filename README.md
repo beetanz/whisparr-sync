@@ -15,8 +15,10 @@ Automated management of scene files, including:
 
 - When a scene is updated, if it has a **StashDB ID**, the plugin adds or updates the corresponding movie in Whisparr.  
 - Scenes containing **ignored tags** are **skipped entirely** — no API calls or file processing are performed.  
-- Files associated with the scene can be automatically imported into Whisparr.  
-- Imported files can optionally be moved into the Whisparr directory and queued for renaming.  
+- The scene's file is imported into Whisparr. Whisparr stores **one file per scene**, so for a Stash scene with several files only Stash's **primary file** is used; the others are left untouched.  
+- If the file is outside the Whisparr scene folder it is moved there first (`MOVE_FILES`). A move never overwrites an existing file.  
+- **Existing Whisparr files are never replaced.** If Whisparr already has a file for the scene and it isn't the Stash file, the scene is reported as `Conflict` and nothing is changed. (Importing over an existing file makes Whisparr delete the old one.)  
+- After import the plugin checks Whisparr registered exactly that file, then optionally renames it.  
 - Detailed logging is provided for both console and file outputs.  
 
 ---
@@ -64,14 +66,14 @@ Manual Installation:
 | `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
-| `MOVE_FILES` | When `true`, files are moved to the Whisparr directory instead of just checked. | `False` |
+| `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
 | `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
 | `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
-| `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. If not set, or not found in Whisparr, the plugin uses the **first available root folder**. | `None` |
+| `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. Must be an existing Whisparr root folder. If not set, the plugin uses the **first available root folder**. | `None` |
 | `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
 | `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. In the Stash UI, a comma-separated list or a JSON array. | `[]` |
 | `PATH_MAPPING` | Whisparr path prefix → Stash path prefix, for setups where Stash and Whisparr see the same files at different paths (e.g. separate containers). See [Mappings](#mappings). | `{}` |
-| `DRY_RUN` | Log what would happen without creating movies in Whisparr, moving files or importing. Read-only Whisparr lookups still run. | `False` |
+| `DRY_RUN` | Log the planned create/move/import without doing any of it. Read-only Whisparr lookups still run, so conflicts and missing files are still reported. | `False` |
 | `COMMAND_TIMEOUT` | Seconds to wait for Whisparr to finish an import or rename command before marking the scene `Failed`. The command may still finish in Whisparr. | `300` |
 | `COMMAND_POLL_INTERVAL` | Seconds between status checks while waiting for a command. | `2` |
 | `BULK_DELAY_SECONDS` | Pause between scenes during **Sync All Scenes**, to avoid overloading Whisparr. `0` disables it. | `0.1` |
@@ -117,7 +119,7 @@ VR=/data/whisparr/vr; Amateur=/data/whisparr/amateur
 ```
 
 - `ROOT_FOLDER_MAP`: tag names are matched exactly (case-sensitive). If a scene has several mapped tags, the first one in the scene's tag order wins. The folder must already exist as a root folder in Whisparr.
-- `PATH_MAPPING`: the key is the prefix as Whisparr reports it, the value is the same location as Stash sees it. Use forward slashes.
+- `PATH_MAPPING`: the key is the prefix as Whisparr reports it, the value is the same location as Stash sees it. Use forward slashes. The longest matching prefix wins. Files are matched by full path after mapping, never by file name alone, so a missing or wrong mapping makes the import fail instead of picking the wrong file.
 
 Settings from the Stash UI override `config.toml`.
 
@@ -127,17 +129,32 @@ Settings from the Stash UI override `config.toml`.
 
 **Sync All Scenes** processes every scene in the Stash database, newest first, and writes two files to `LOG_FILE_LOCATION`:
 
-- `bulk_results.csv`: one row per scene with its result (`Success`, `DryRun`, `Failed`, `SkippedTag`, `NoStashDB ID`, `Error`).
+- `bulk_results.csv`: one row per scene with its result.
 - `no_stashdb.csv`: scenes skipped because they have no StashDB ID.
 
-Re-running the task **resumes**: scenes already recorded as `Success` in `bulk_results.csv` are skipped. Delete that file to force a full re-sync. Combine with `DRY_RUN` to preview a bulk run first; dry-run rows are recorded as `DryRun`, so the real run still processes those scenes.
+| Result | Meaning |
+| --- | --- |
+| `Success` | File imported and verified, or Whisparr already had this exact file. |
+| `DryRun` | `DRY_RUN` was on; nothing changed. |
+| `NeedsMove` | File is outside Whisparr's scene folder and `MOVE_FILES` is off. |
+| `Conflict` | Whisparr already has a different file for the scene, or a different file is in the way of the move. Nothing was changed; resolve it by hand. |
+| `NoFiles` | The Stash scene has no files. |
+| `SkippedTag` | The scene has an `IGNORE_TAGS` tag. |
+| `NoStashDB ID` | No StashDB ID for the configured endpoint. |
+| `Failed` / `Error` | Something went wrong; see the log. |
+
+**Resuming:** running **Sync All Scenes** again skips scenes recorded as `Success` and retries everything else. It does not notice scenes that changed after they succeeded. The scene-update hook covers those.
+
+**Fresh run:** **Sync All Scenes (fresh run)** renames the previous `bulk_results.csv` and `no_stashdb.csv` to `bulk_results.<timestamp>.csv` / `no_stashdb.<timestamp>.csv` and processes every scene. Use it after changing settings such as `PATH_MAPPING` or `MOVE_FILES`. From the command line: `--bulk --fresh`.
+
+Combine either with `DRY_RUN` to preview first. Dry-run rows are recorded as `DryRun`, so the real run still processes those scenes.
 
 ---
 
 ### Whisparr Defaults
 
 - New movies are created in Whisparr using the **quality profile** and **root folder** configured in the plugin settings (`QUALITY_PROFILE` and `ROOT_FOLDER`).  
-- Root folder priority: a matching `ROOT_FOLDER_MAP` tag, then `ROOT_FOLDER` (if it exists in Whisparr), then **the first available root folder** from your Whisparr instance.  
+- Root folder priority: a matching `ROOT_FOLDER_MAP` tag, then `ROOT_FOLDER`, then **the first available root folder** from your Whisparr instance. A mapped or configured folder that isn't a root folder in Whisparr fails the scene with an error; it never falls back to a different folder.  
 - Adjust these plugin settings if you want different defaults for new movies.
 
 ---
@@ -157,11 +174,13 @@ Re-running the task **resumes**: scenes already recorded as `Success` in `bulk_r
 3. Fetches the scene from Stash and checks for ignored tags.
 4. Checks if the movie already exists in Whisparr.
 5. Creates the movie in Whisparr if it does not exist.
-6. Processes all files in the scene:
-    - Moves files if needed
-    - Imports matching files into Whisparr in one `ManualImport` command and waits for it to finish
-    - Checks Whisparr registered the files
-7. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards.
+6. Picks Stash's primary file and asks Whisparr what files the scene already has:
+    - Whisparr already has this file → nothing to import.
+    - Whisparr has a different file → `Conflict`, stop.
+    - File outside Whisparr's scene folder → move it (`MOVE_FILES`, never overwriting) or report `NeedsMove`.
+7. Imports the file with one `ManualImport` command, matched to Whisparr's import preview by full path (after `PATH_MAPPING`), and waits for the command to finish.
+8. Checks Whisparr now holds exactly that file.
+9. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards. This also runs when the file was already imported, so a failed rename is retried.
 
 ---
 ## Workflow Example
@@ -170,27 +189,26 @@ Re-running the task **resumes**: scenes already recorded as `Success` in `bulk_r
 flowchart TD
     A[Scene Updated in Stash] --> B{Has StashDB ID?}
     B -- No --> Z[Skip Scene]
-    B -- Yes --> C[Load Plugin Configuration]
-    C --> D{Scene Has Ignored Tag?}
-    D -- Yes --> Z[Skip Scene]
-    D -- No --> E[Check if Movie Exists in Whisparr]
-    E -- Exists --> F[Set Whisparr Scene]
-    E -- Not Exists --> G[Create Movie in Whisparr with Configured Defaults]
-    F --> H[Iterate Scene Files]
-    G --> H
-    H --> I{File in Whisparr Directory?}
-    I -- Yes --> J[Import File if Not Already Imported]
+    B -- Yes --> D{Scene Has Ignored Tag?}
+    D -- Yes --> Z
+    D -- No --> E{Scene Exists in Whisparr?}
+    E -- No --> G[Create Scene in Validated Root Folder]
+    E -- Yes --> H
+    G --> H{Whisparr Already Has a File?}
+    H -- "Yes, this file" --> R
+    H -- "Yes, a different file" --> C[Conflict: change nothing]
+    H -- No --> I{Primary File in Whisparr Folder?}
+    I -- Yes --> J
     I -- No --> K{MOVE_FILES Enabled?}
-    K -- Yes --> L[Move File to Whisparr Directory]
-    K -- No --> M[Skip File]
-    J --> N{WHISPARR_RENAME Enabled?}
-    L --> N
-    N -- Yes --> O[Rename Files Flagged by Whisparr Rename Preview]
-    N -- No --> P[File Processing Done]
-    M --> P
-    O --> P
-    P --> Q[All Files Processed]
-    Q --> R[Scene Sync Complete]
+    K -- No --> N[NeedsMove]
+    K -- Yes --> L{Destination Free?}
+    L -- No --> C
+    L -- Yes --> M[Move File] --> J
+    J[ManualImport by Full Path, Wait] --> V{Whisparr Holds Exactly This File?}
+    V -- No --> F[Failed]
+    V -- Yes --> R{WHISPARR_RENAME Enabled?}
+    R -- Yes --> O[Rename Flagged Files, Wait, Re-check] --> S[Success]
+    R -- No --> S
 ```
 
 ---
@@ -211,6 +229,9 @@ Custom exceptions used in the sync:
 - `WhisparrError` – General Whisparr-related error
 - `SceneNotFoundError` – Raised when a scene is missing in Whisparr
 - `ManualImportError` – Raised when manual import fails
+- `ImportConflictError` / `FileCollisionError` – Whisparr has a different file, or a different file blocks the move (result `Conflict`)
+- `MoveRequiredError` – File is outside Whisparr's folder and `MOVE_FILES` is off (result `NeedsMove`)
+- `NoFilesError` – The Stash scene has no files (result `NoFiles`)
 
 ---
 ## License

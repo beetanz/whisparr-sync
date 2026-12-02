@@ -170,48 +170,68 @@ class TestQueueCommandErrorLogging:
 
 
 class TestProcessScene:
-    def _make_iface(self, dry_run=False):
+    """Orchestration only; planning/import behaviour is in test_import_safety.py."""
+
+    def _make_iface(self, dry_run=False, rename=True, action="import"):
+        from whisparr_sync import ImportPlan, StashFile
         scene = _make_scene()
-        iface, http = _make_interface(scene=scene, dry_run=dry_run)
+        iface, http = _make_interface(scene=scene, dry_run=dry_run, rename=rename)
         ws = _make_whisparr_scene()
         iface.find_existing_scene = MagicMock(return_value=ws)
         iface.create_scene = MagicMock()
-        iface.process_stash_files = MagicMock(return_value=False)
-        iface.import_stash_file = MagicMock()
+        plan = ImportPlan(action, StashFile(path=Path("/x/a.mp4")), Path("/x/a.mp4"))
+        iface.plan_import = MagicMock(return_value=plan)
+        iface.import_file = MagicMock()
+        iface.rename_files = MagicMock()
         iface._queue_command = MagicMock()
         return iface
 
-    def test_queues_refresh_when_files_moved(self):
-        iface = self._make_iface()
-        iface.process_stash_files = MagicMock(return_value=True)
-        iface.process_scene()
-        iface._queue_command.assert_any_call("RefreshMovie")
-
     def test_refetches_scene_after_create(self):
-        """After create_scene, process_scene fetches the newly-created scene."""
         iface = self._make_iface()
         ws = _make_whisparr_scene()
-        # First call: not found; second: found after create
         iface.find_existing_scene = MagicMock(side_effect=[None, ws])
         iface.process_scene()
         iface.create_scene.assert_called_once()
         assert iface.find_existing_scene.call_count == 2
 
-    def test_dry_run_logs_but_skips_ops(self):
+    def test_raises_when_created_scene_not_found(self):
+        from whisparr_sync import SceneNotFoundError
+        iface = self._make_iface()
+        iface.find_existing_scene = MagicMock(return_value=None)
+        with pytest.raises(SceneNotFoundError):
+            iface.process_scene()
+
+    def test_imports_then_renames(self):
+        iface = self._make_iface()
+        iface.process_scene()
+        iface.import_file.assert_called_once()
+        iface.rename_files.assert_called_once()
+        iface._queue_command.assert_not_called()
+
+    def test_already_imported_skips_import_but_retries_rename(self):
+        iface = self._make_iface(action="already_imported")
+        iface.process_scene()
+        iface.import_file.assert_not_called()
+        iface.rename_files.assert_called_once()
+
+    def test_rename_disabled_refreshes_after_import(self):
+        iface = self._make_iface(rename=False)
+        iface.process_scene()
+        iface.rename_files.assert_not_called()
+        iface._queue_command.assert_called_once_with("RefreshMovie")
+
+    def test_rename_disabled_and_already_imported_does_nothing(self):
+        iface = self._make_iface(rename=False, action="already_imported")
+        iface.process_scene()
+        iface._queue_command.assert_not_called()
+
+    def test_dry_run_plans_but_does_not_act(self):
         iface = self._make_iface(dry_run=True)
         iface.process_scene()
-        iface.process_stash_files.assert_not_called()
-        iface.import_stash_file.assert_not_called()
-
-
-class TestProcessStashFilesSceneNotFound:
-    def test_raises_when_no_whisparr_scene(self):
-        from whisparr_sync import SceneNotFoundError
-        scene = _make_scene()
-        iface, _ = _make_interface(scene=scene)
-        iface.whisparr_scene = None
-        with pytest.raises(SceneNotFoundError):
-            iface.process_stash_files()
+        iface.plan_import.assert_called_once()
+        iface.import_file.assert_not_called()
+        iface.rename_files.assert_not_called()
+        iface._queue_command.assert_not_called()
 
 
 class TestStashHelpers:

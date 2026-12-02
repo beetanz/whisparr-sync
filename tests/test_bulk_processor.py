@@ -291,3 +291,39 @@ class TestBulkProcessorRateLimit:
             bulk_processor(config)
 
         mock_time.sleep.assert_not_called()
+
+
+class TestBulkFreshRun:
+    def _run(self, tmp_path, fresh):
+        stash = MagicMock()
+        stash.get_configuration.return_value = {"general": {"databasePath": ":memory:"}}
+        StashHelpers._stash_conn = stash
+        processed = []
+        with (
+            patch("whisparr_sync.process_single_scene",
+                  side_effect=lambda cfg, sid: processed.append(sid) or "Success"),
+            patch("sqlite3.connect") as mock_db,
+        ):
+            mock_db.return_value.__enter__.return_value.cursor.return_value.fetchall.return_value = [(10,), (11,)]
+            bulk_processor(_make_config(tmp_path, DEV_MODE=True), fresh=fresh)
+        StashHelpers._stash_conn = None
+        return processed
+
+    def test_fresh_run_archives_results_and_processes_everything(self, tmp_path):
+        _write_csv(tmp_path / "bulk_results.csv", [[10, "Success"], [11, "Success"]])
+        (tmp_path / "no_stashdb.csv").write_text("scene_id\n3\n")
+
+        processed = self._run(tmp_path, fresh=True)
+
+        assert sorted(processed) == [10, 11]
+        archived = sorted(p.name for p in tmp_path.glob("bulk_results.*.csv"))
+        assert len(archived) == 1
+        assert "10,Success" in (tmp_path / archived[0]).read_text()
+        assert len(list(tmp_path.glob("no_stashdb.*.csv"))) == 1
+        rows = (tmp_path / "bulk_results.csv").read_text().splitlines()
+        assert rows[0] == "scene_id,result" and len(rows) == 3
+
+    def test_resume_without_fresh_skips_successes(self, tmp_path):
+        _write_csv(tmp_path / "bulk_results.csv", [[10, "Success"]])
+        assert self._run(tmp_path, fresh=False) == [11]
+        assert list(tmp_path.glob("bulk_results.*.csv")) == []

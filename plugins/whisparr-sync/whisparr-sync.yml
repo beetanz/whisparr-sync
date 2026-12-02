@@ -12,9 +12,13 @@ hooks:
       - Scene.Update.Post
 tasks:
   - name: "Sync All Scenes to Whisparr"
-    description: Syncs all the scenes in the database to Whisparr
+    description: Syncs all scenes to Whisparr. Resumes a previous run, skipping scenes already recorded as Success.
     defaultArgs:
       mode: bulk
+  - name: "Sync All Scenes to Whisparr (fresh run)"
+    description: Archives previous bulk results and processes every scene again.
+    defaultArgs:
+      mode: bulk_fresh
 settings:
   WHISPARR_URL:
     displayName: Whisparr URL
@@ -32,7 +36,7 @@ settings:
     type: BOOLEAN
   MOVE_FILES:
     displayName: Move Files
-    description: Move files after processing
+    description: Move Stash files that are outside Whisparr's scene folder into it before import. Never overwrites an existing file.
     type: BOOLEAN
 
   WHISPARR_RENAME:
@@ -47,7 +51,7 @@ settings:
 
   ROOT_FOLDER:
     displayName: Root Folder
-    description: Optional root folder for downloads
+    description: Whisparr root folder for new scenes. Must exist in Whisparr; leave empty to use the first one.
     type: STRING
 
   IGNORE_TAGS:
