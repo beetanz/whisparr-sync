@@ -55,6 +55,26 @@ settings:
     description: List of tags to ignore when adding
     type: STRING
 
+  ROOT_FOLDER_MAP:
+    displayName: Root Folder by Tag
+    description: 'Send scenes with a given Stash tag to a specific Whisparr root folder. Format: Tag A=/data/a; Tag B=/data/b (or a JSON object). First matching tag wins; overrides Root Folder.'
+    type: STRING
+
+  PATH_MAPPING:
+    displayName: Path Mapping
+    description: 'Translate Whisparr paths to the paths Stash sees, when they differ. Format: /whisparr/prefix=/stash/prefix; ... (or a JSON object).'
+    type: STRING
+
+  DRY_RUN:
+    displayName: Dry Run
+    description: Log what would happen without creating scenes in Whisparr, moving files or importing. Read-only API calls still run.
+    type: BOOLEAN
+
+  BULK_DELAY_SECONDS:
+    displayName: Bulk Delay (seconds)
+    description: Pause between scenes during Sync All Scenes, to avoid overloading Whisparr. Default 0.1.
+    type: NUMBER
+
   # =========================
   # Logging Configuration
   # =========================

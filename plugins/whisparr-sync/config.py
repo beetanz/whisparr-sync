@@ -76,6 +76,49 @@ class PluginConfig(BaseModel):
                 return [t.strip() for t in v.split(",") if t.strip()]
         return list(v)
 
+    @field_validator("ROOT_FOLDER_MAP", "PATH_MAPPING", mode="before")
+    @classmethod
+    def parse_mapping(cls, v):
+        """Accept a dict (TOML) or a string (Stash UI).
+
+        String forms:
+          JSON object:  {"Tag A": "/data/a", "Tag B": "/data/b"}
+          Pairs:        Tag A=/data/a; Tag B=/data/b
+        """
+        if not v:
+            return {}
+        if isinstance(v, dict):
+            return {str(k): str(val) for k, val in v.items()}
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"invalid JSON object: {e}") from e
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON value must be an object")
+                return {str(k): str(val) for k, val in parsed.items()}
+            result = {}
+            for pair in s.split(";"):
+                if not pair.strip():
+                    continue
+                key, sep, val = pair.partition("=")
+                if not sep or not key.strip() or not val.strip():
+                    raise ValueError(f"expected 'key=value', got {pair.strip()!r}")
+                result[key.strip()] = val.strip()
+            return result
+        return v
+
+    @field_validator("BULK_DELAY_SECONDS", mode="before")
+    @classmethod
+    def non_negative_delay(cls, v):
+        if v in ("", None):
+            return 0.1
+        if float(v) < 0:
+            raise ValueError("must be >= 0")
+        return v
+
     @field_validator("ROOT_FOLDER", mode="before")
     @classmethod
     def normalize_paths(cls, v):

@@ -103,6 +103,15 @@ class TestProcessSingleScene:
             result = process_single_scene(config, scene_id=1)
         assert result == "Success"
 
+    def test_returns_dry_run_instead_of_success_in_dry_run_mode(self):
+        """Dry runs must not be recorded as Success, or bulk resume skips them later."""
+        self._make_stash_conn()
+        config = _make_config(DRY_RUN=True)
+        with patch("whisparr_sync.WhisparrInterface") as MockIface:
+            MockIface.return_value.process_scene.return_value = None
+            result = process_single_scene(config, scene_id=1)
+        assert result == "DryRun"
+
     def test_returns_failed_on_validation_error(self):
         """ValidationError during scene model construction returns Failed."""
         conn = MagicMock()

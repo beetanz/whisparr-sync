@@ -47,7 +47,7 @@ class TestLoadAlreadyProcessed:
 
     def test_skips_non_success_rows(self, tmp_path):
         p = tmp_path / "bulk_results.csv"
-        _write_csv(p, [[1, "Failed"], [2, "SkippedTag"], [3, "Error"]])
+        _write_csv(p, [[1, "Failed"], [2, "SkippedTag"], [3, "Error"], [4, "DryRun"]])
         assert _load_already_processed(p) == set()
 
     def test_ignores_malformed_scene_id(self, tmp_path):

@@ -60,15 +60,19 @@ Manual Installation:
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `WHISPARR_URL` | Base URL to your Whisparr instance. | `"localhost:6969"` |
-| `WHISPARR_API_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
+| `WHISPARR_URL` | Base URL to your Whisparr instance. `http://` is added if no scheme is given; trailing slashes are removed. | `"localhost:6969"` |
+| `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
 | `MOVE_FILES` | When `true`, files are moved to the Whisparr directory instead of just checked. | `False` |
 | `WHISPARR_RENAME` | When `true`, imported files are queued for renaming. | `True` |
 | `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
-| `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. If not set, the plugin uses the **first available root folder**. | `None` |
-| `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. | `[]` |
+| `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. If not set, or not found in Whisparr, the plugin uses the **first available root folder**. | `None` |
+| `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
+| `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. In the Stash UI, a comma-separated list or a JSON array. | `[]` |
+| `PATH_MAPPING` | Whisparr path prefix → Stash path prefix, for setups where Stash and Whisparr see the same files at different paths (e.g. separate containers). See [Mappings](#mappings). | `{}` |
+| `DRY_RUN` | Log what would happen without creating movies in Whisparr, moving files or importing. Read-only Whisparr lookups still run. | `False` |
+| `BULK_DELAY_SECONDS` | Pause between scenes during **Sync All Scenes**, to avoid overloading Whisparr. `0` disables it. | `0.1` |
 | `MAX_LOG_BODY` | Maximum length of JSON preview when logging HTTP requests/responses. | `1000` |
 | `MAX_PATH_LENGTH` | Maximum length for displaying file paths in logs. | `100` |
 
@@ -79,7 +83,7 @@ Manual Installation:
 | `LOG_LEVEL` | Stash / console logging level. | `"INFO"` |
 | `LOG_FILE_ENABLE` | Enable file logging. | `False` |
 | `LOG_FILE_LEVEL` | Logging level for file output. | `"DEBUG"` |
-| `LOG_FILE_LOCATION` | File path for log output; empty = default (`stashtest.log`). | `""` |
+| `LOG_FILE_LOCATION` | Directory for log files and bulk-sync CSVs; empty = `./logs`. | `""` |
 | `LOG_FILE_TYPE` | File logging type: `SINGLE-FILE`, `ROTATING_SIZE`, or `ROTATING_TIME`. | `"SINGLE-FILE"` |
 | `LOG_FILE_MAX_BYTES` | Max size in bytes for `ROTATING_SIZE`. | `5_000_000` |
 | `LOG_FILE_BACKUP_COUNT` | Number of backup logs to keep. | `3` |
@@ -88,12 +92,50 @@ Manual Installation:
 | `LOG_CONSOLE_ENABLE` | Enable console logging. | `False` |
 
 
+### Mappings
+
+`ROOT_FOLDER_MAP` and `PATH_MAPPING` are key → value maps.
+
+In `config.toml`, use tables. They must stay at the end of the file, because every key after a `[table]` header belongs to that table:
+
+```toml
+[ROOT_FOLDER_MAP]
+"VR" = "/data/whisparr/vr"
+"Amateur" = "/data/whisparr/amateur"
+
+[PATH_MAPPING]
+"/data/whisparr" = "/mnt/media/whisparr"
+```
+
+In the Stash plugin settings, enter `key=value` pairs separated by `;`, or a JSON object:
+
+```
+VR=/data/whisparr/vr; Amateur=/data/whisparr/amateur
+{"VR": "/data/whisparr/vr", "Amateur": "/data/whisparr/amateur"}
+```
+
+- `ROOT_FOLDER_MAP`: tag names are matched exactly (case-sensitive). If a scene has several mapped tags, the first one in the scene's tag order wins. The folder must already exist as a root folder in Whisparr.
+- `PATH_MAPPING`: the key is the prefix as Whisparr reports it, the value is the same location as Stash sees it. Use forward slashes.
+
+Settings from the Stash UI override `config.toml`.
+
+---
+
+### Bulk Sync
+
+**Sync All Scenes** processes every scene in the Stash database, newest first, and writes two files to `LOG_FILE_LOCATION`:
+
+- `bulk_results.csv`: one row per scene with its result (`Success`, `DryRun`, `Failed`, `SkippedTag`, `NoStashDB ID`, `Error`).
+- `no_stashdb.csv`: scenes skipped because they have no StashDB ID.
+
+Re-running the task **resumes**: scenes already recorded as `Success` in `bulk_results.csv` are skipped. Delete that file to force a full re-sync. Combine with `DRY_RUN` to preview a bulk run first; dry-run rows are recorded as `DryRun`, so the real run still processes those scenes.
+
 ---
 
 ### Whisparr Defaults
 
 - New movies are created in Whisparr using the **quality profile** and **root folder** configured in the plugin settings (`QUALITY_PROFILE` and `ROOT_FOLDER`).  
-- If `ROOT_FOLDER` is not specified, the plugin will use **the first available root folder** from your Whisparr instance.  
+- Root folder priority: a matching `ROOT_FOLDER_MAP` tag, then `ROOT_FOLDER` (if it exists in Whisparr), then **the first available root folder** from your Whisparr instance.  
 - Adjust these plugin settings if you want different defaults for new movies.
 
 ---

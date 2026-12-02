@@ -154,3 +154,49 @@ class TestNewConfigFields:
         cfg = PluginConfig(**{**BASE, "IGNORE_TAGS": "skip,ignore"})
         assert "skip" in cfg.IGNORE_TAGS
         assert "ignore" in cfg.IGNORE_TAGS
+
+
+class TestMappingParsing:
+    """ROOT_FOLDER_MAP / PATH_MAPPING arrive as dicts from TOML, strings from the Stash UI."""
+
+    @pytest.mark.parametrize("field", ["ROOT_FOLDER_MAP", "PATH_MAPPING"])
+    @pytest.mark.parametrize("value", ["", None, {}, "   "])
+    def test_empty_values_give_empty_dict(self, field, value):
+        cfg = PluginConfig(**{**BASE, field: value})
+        assert getattr(cfg, field) == {}
+
+    @pytest.mark.parametrize("field", ["ROOT_FOLDER_MAP", "PATH_MAPPING"])
+    def test_dict_from_toml(self, field):
+        cfg = PluginConfig(**{**BASE, field: {"VR": "/data/vr"}})
+        assert getattr(cfg, field) == {"VR": "/data/vr"}
+
+    def test_json_object_string(self):
+        cfg = PluginConfig(**{**BASE, "ROOT_FOLDER_MAP": '{"VR": "/data/vr", "Tag B": "/data/b"}'})
+        assert cfg.ROOT_FOLDER_MAP == {"VR": "/data/vr", "Tag B": "/data/b"}
+
+    def test_pair_string_with_spaces_and_trailing_separator(self):
+        cfg = PluginConfig(**{**BASE, "ROOT_FOLDER_MAP": " VR=/data/vr ;Tag B = /data/b; "})
+        assert cfg.ROOT_FOLDER_MAP == {"VR": "/data/vr", "Tag B": "/data/b"}
+
+    def test_pair_value_may_contain_equals(self):
+        cfg = PluginConfig(**{**BASE, "PATH_MAPPING": "/whisparr=/mnt/a=b"})
+        assert cfg.PATH_MAPPING == {"/whisparr": "/mnt/a=b"}
+
+    @pytest.mark.parametrize("bad", ["VR", "=/data/vr", "VR=", '{"VR": ', '["VR"]'])
+    def test_malformed_string_raises(self, bad):
+        with pytest.raises(ValidationError):
+            PluginConfig(**{**BASE, "ROOT_FOLDER_MAP": bad})
+
+
+class TestBulkDelay:
+    def test_empty_uses_default(self):
+        cfg = PluginConfig(**{**BASE, "BULK_DELAY_SECONDS": ""})
+        assert cfg.BULK_DELAY_SECONDS == 0.1
+
+    def test_negative_raises(self):
+        with pytest.raises(ValidationError):
+            PluginConfig(**{**BASE, "BULK_DELAY_SECONDS": -1})
+
+    def test_numeric_string_from_ui(self):
+        cfg = PluginConfig(**{**BASE, "BULK_DELAY_SECONDS": "2.5"})
+        assert cfg.BULK_DELAY_SECONDS == 2.5

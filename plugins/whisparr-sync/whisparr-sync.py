@@ -774,7 +774,9 @@ def process_single_scene(config, scene_id):
     except Exception as e:
         logger.exception(f"Unexpected error during scene processing: {e}")
         return "Failed"
-    return "Success"
+    # Not "Success": bulk resume skips Success rows, so a dry run must not
+    # mark scenes as done.
+    return "DryRun" if config.DRY_RUN else "Success"
 
 
 from typing import Optional
