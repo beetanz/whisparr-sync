@@ -88,3 +88,39 @@ def test_scene_contract(stash, scanned_scene):
     assert has_ignored_tag(model, ["contract-ignore"]) == "contract-ignore"
     assert model.paths == [Path("/data/contract.mp4")]
     assert model.files[0].size == int(scanned_scene["files"][0]["size"])
+
+
+@pytest.mark.skipif(not os.getenv("STASH_IT_NATIVE"), reason="native plugin not installed")
+def test_native_scene_update_hook(stash, scanned_scene):
+    import subprocess
+
+    scene_id = scanned_scene["id"]
+    tag_name = "contract-ignore"
+    tags = graphql("{ allTags { id name } }")["allTags"]
+    tag = next((t for t in tags if t["name"] == tag_name), None)
+    if tag is None:
+        tag = graphql('mutation { tagCreate(input: {name: "contract-ignore"}) { id } }')["tagCreate"]
+    log = f"/root/.stash/contract-logs/scene_{scene_id}.log"
+    subprocess.run(["docker", "exec", "stash-it", "rm", "-f", log], check=True)
+    graphql(
+        """mutation Update($input: SceneUpdateInput!) {
+          sceneUpdate(input: $input) { id }
+        }""",
+        {"input": {
+            "id": scene_id,
+            "title": "Native hook contract",
+            "tag_ids": [tag["id"]],
+            "stash_ids": [{"endpoint": "https://stashdb.org/graphql",
+                           "stash_id": "00000000-0000-4000-8000-000000000001"}],
+        }},
+    )
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ["docker", "exec", "stash-it", "cat", log],
+            capture_output=True, text=True,
+        )
+        if "skipped due to ignored tag: contract-ignore" in result.stdout:
+            return
+        time.sleep(1)
+    pytest.fail("Native Scene.Update.Post hook did not produce expected skip log")
