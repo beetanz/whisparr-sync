@@ -1,0 +1,73 @@
+name: Live Stash
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Stash container image or digest
+        default: stashapp/stash:latest
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  stash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg
+          pip install -r plugins/whisparr-sync/requirements.txt pytest
+      - name: Start disposable Stash
+        env:
+          IMAGE: ${{ inputs.image || 'stashapp/stash:latest' }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/sit/config" "$RUNNER_TEMP/sit/data"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=320x240:r=25 -t 2 -c:v libx264 -pix_fmt yuv420p "$RUNNER_TEMP/sit/data/contract.mp4"
+          cat > "$RUNNER_TEMP/sit/config/config.yml" <<'EOF'
+          stash:
+            - path: /data
+              excludeVideo: false
+              excludeImage: false
+          database: /root/.stash/stash-go.sqlite
+          generated: /root/.stash/generated
+          metadata: /root/.stash/metadata
+          cache: /root/.stash/cache
+          port: 9999
+          EOF
+          docker pull "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
+          docker run -d --name stash-it -p 127.0.0.1:9999:9999 \
+            -v "$RUNNER_TEMP/sit/config:/root/.stash" \
+            -v "$RUNNER_TEMP/sit/data:/data" "$IMAGE"
+          for i in $(seq 1 90); do
+            if curl -fsS -H 'Content-Type: application/json' \
+              -d '{"query":"{ version { version } }"}' http://localhost:9999/graphql | grep -q '"version"'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Run live Stash tests
+        env:
+          STASH_IT_URL: http://localhost:9999
+        run: pytest tests/integration/test_stash_live.py -v -rs
+      - name: Stash logs
+        if: failure()
+        run: docker logs stash-it 2>&1 | tail -n 400
+      - name: Cleanup
+        if: always()
+        run: docker rm -f stash-it || true
