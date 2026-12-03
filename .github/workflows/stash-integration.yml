@@ -48,9 +48,13 @@ jobs:
           cache: /root/.stash/cache
           port: 9999
           EOF
+          mkdir -p "$RUNNER_TEMP/sit/config/plugins"
+          cp -a plugins/whisparr-sync "$RUNNER_TEMP/sit/config/plugins/"
+          sed -i 's/^WHISPARR_KEY = ""/WHISPARR_KEY = "disposable-test-key"/; s/^IGNORE_TAGS = \[\]/IGNORE_TAGS = ["contract-ignore"]/; s|^LOG_FILE_LOCATION = ""|LOG_FILE_LOCATION = "/root/.stash/contract-logs"|; s/^LOG_FILE_ENABLE = false/LOG_FILE_ENABLE = true/; s/^DRY_RUN = false/DRY_RUN = true/' "$RUNNER_TEMP/sit/config/plugins/whisparr-sync/config.toml"
           docker pull "$IMAGE"
           docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
           docker run -d --name stash-it -p 127.0.0.1:9999:9999 \
+            -e PATH=/opt/stash-plugin-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             -v "$RUNNER_TEMP/sit/config:/root/.stash" \
             -v "$RUNNER_TEMP/sit/data:/data" "$IMAGE"
           for i in $(seq 1 90); do
@@ -61,9 +65,21 @@ jobs:
             sleep 2
           done
           exit 1
+      - name: Install plugin dependencies inside Stash
+        run: |
+          docker exec stash-it sh -ec '
+            if ! command -v python3 >/dev/null || ! python3 -m venv --help >/dev/null 2>&1; then
+              if command -v apk >/dev/null; then apk add --no-cache python3 py3-pip; elif command -v apt-get >/dev/null; then apt-get update && apt-get install -y python3 python3-venv python3-pip; else exit 1; fi
+            fi
+            python3 -m venv /opt/stash-plugin-venv
+            python -m pip install -r /root/.stash/plugins/whisparr-sync/requirements.txt
+            python -m pip check
+            python -c "import requests, pydantic, stashapi"
+          '
       - name: Run live Stash tests
         env:
           STASH_IT_URL: http://localhost:9999
+          STASH_IT_NATIVE: "1"
         run: pytest tests/integration/test_stash_live.py -v -rs
       - name: Stash logs
         if: failure()
