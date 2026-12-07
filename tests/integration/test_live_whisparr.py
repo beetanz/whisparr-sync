@@ -1,18 +1,10 @@
 """End-to-end tests against a real Whisparr v3 container.
 
-Skipped unless WHISPARR_IT_URL is set. CI starts the container (see
-.github/workflows/integration.yml); to run locally:
-
-    mkdir -p /tmp/wit/config /tmp/wit/data
-    cp tests/integration/whisparr-config.xml /tmp/wit/config/config.xml
-    docker run -d --name whisparr-it -p 6969:6969 -e PUID=$(id -u) -e PGID=$(id -g) \\
-        -v /tmp/wit/config:/config -v /tmp/wit/data:/data ghcr.io/hotio/whisparr:v3
-    WHISPARR_IT_URL=http://localhost:6969 WHISPARR_IT_LOCAL_DATA=/tmp/wit/data \\
-        pytest tests/integration -v
+Set WHISPARR_IT_URL to enable these tests. See the README's Development
+section for the throwaway Whisparr and the scene metadata fixture server.
 
 The container mounts WHISPARR_IT_LOCAL_DATA at /data, so PATH_MAPPING
-{"/data": WHISPARR_IT_LOCAL_DATA} is exercised for real. Whisparr needs
-internet access to its metadata API (api.whisparr.com) to add scenes.
+{"/data": WHISPARR_IT_LOCAL_DATA} is exercised for real.
 
 Each test deletes every scene (and its files) first: use a throwaway
 Whisparr only.
@@ -35,8 +27,8 @@ KEY = os.environ.get("WHISPARR_IT_KEY", "0123456789abcdef0123456789abcdef")
 LOCAL_DATA = Path(os.environ.get("WHISPARR_IT_LOCAL_DATA", "/nonexistent"))
 REMOTE_DATA = os.environ.get("WHISPARR_IT_REMOTE_DATA", "/data")
 
-# A StashDB scene known to Whisparr's metadata API, with a 1-minute runtime
-# so a short generated video isn't rejected as a sample.
+# Served by metadata/scene/<id>. Its one-minute runtime lets the generated
+# video pass Whisparr's sample check.
 STASH_ID = "fa79ea97-9d34-4194-8cd0-e1aaa018ee63"
 
 pytestmark = [

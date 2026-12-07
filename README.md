@@ -234,15 +234,18 @@ pip install -r plugins/whisparr-sync/requirements.txt pytest
 pytest
 ```
 
-Live tests run the plugin against a real Whisparr v3 container (CI does this in `.github/workflows/integration.yml`). They delete every scene in that Whisparr, so use a throwaway instance. Needs Docker, ffmpeg and internet access for Whisparr's metadata API:
+Live tests run the plugin against a real Whisparr v3 container (CI does this in `.github/workflows/integration.yml`). They delete every scene in that Whisparr, so use a throwaway instance. The metadata sidecar serves the test scene from a checked-in fixture. Run with Docker and ffmpeg:
 
 ```bash
 mkdir -p /tmp/wit/config /tmp/wit/data
 cp tests/integration/whisparr-config.xml /tmp/wit/config/config.xml
 docker run -d --name whisparr-it -p 6969:6969 -e PUID=$(id -u) -e PGID=$(id -g) \
     -v /tmp/wit/config:/config -v /tmp/wit/data:/data ghcr.io/hotio/whisparr:v3
+docker run -d --name whisparr-metadata --network container:whisparr-it \
+    -v "$PWD/tests/integration/metadata:/metadata:ro" \
+    busybox:1.37 httpd -f -p 127.0.0.1:8081 -h /metadata
 WHISPARR_IT_URL=http://localhost:6969 WHISPARR_IT_LOCAL_DATA=/tmp/wit/data pytest tests/integration -v
-docker rm -f whisparr-it
+docker rm -f whisparr-metadata whisparr-it
 ```
 
 ---

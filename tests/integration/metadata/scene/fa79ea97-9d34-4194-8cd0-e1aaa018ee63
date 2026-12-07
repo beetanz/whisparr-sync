@@ -1,0 +1,22 @@
+{
+  "itemType": "scene",
+  "foreignIds": {
+    "stashId": "fa79ea97-9d34-4194-8cd0-e1aaa018ee63"
+  },
+  "title": "Fixture Scene",
+  "year": 2010,
+  "releaseDate": "2010-06-01",
+  "releaseDateUtc": "2010-06-01T00:00:00Z",
+  "duration": 1,
+  "genres": [],
+  "images": [],
+  "credits": [],
+  "studio": {
+    "title": "Fixture Studio",
+    "foreignIds": {
+      "stashId": "71a64ad5-ee07-432e-9cbe-97ddcc23af78"
+    },
+    "aliases": [],
+    "images": []
+  }
+}

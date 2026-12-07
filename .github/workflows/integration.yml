@@ -65,6 +65,9 @@ jobs:
             -e PUID="$(id -u)" -e PGID="$(id -g)" -e TZ=Etc/UTC \
             -v "$WIT/config:/config" -v "$WIT/data:/data" \
             "$IMAGE"
+          docker run -d --name whisparr-metadata --network container:whisparr-it \
+            -v "$PWD/tests/integration/metadata:/metadata:ro" \
+            busybox:1.37 httpd -f -p 127.0.0.1:8081 -h /metadata
           for i in $(seq 1 90); do
             if curl -fsS -H "X-Api-Key: 0123456789abcdef0123456789abcdef" \
                 http://localhost:6969/api/v3/system/status; then
@@ -87,4 +90,4 @@ jobs:
 
       - name: Stop Whisparr
         if: always()
-        run: docker rm -f whisparr-it || true
+        run: docker rm -f whisparr-metadata whisparr-it || true
