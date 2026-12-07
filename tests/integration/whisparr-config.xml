@@ -5,6 +5,7 @@
   <ApiKey>0123456789abcdef0123456789abcdef</ApiKey>
   <AuthenticationMethod>External</AuthenticationMethod>
   <AuthenticationRequired>DisabledForLocalAddresses</AuthenticationRequired>
+  <WhisparrMetadata>http://127.0.0.1:8081/{route}</WhisparrMetadata>
   <Branch>v3</Branch>
   <LogLevel>debug</LogLevel>
   <AnalyticsEnabled>False</AnalyticsEnabled>
