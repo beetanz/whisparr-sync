@@ -1057,7 +1057,8 @@ def preprocessor(dev: bool):
         stash_log.info("\n\n***DEV_MODE***\n\n")
         toml_path = "../../dev.toml"
     else:
-        toml_path = "/root/.stash/plugins/whisparr-sync/config.toml"
+        # Next to this file, wherever Stash installed the plugin.
+        toml_path = str(Path(__file__).resolve().parent / "config.toml")
     STASH_DATA = {}
     if not dev:
         try:
@@ -1066,7 +1067,6 @@ def preprocessor(dev: bool):
                 stash_log.error("No input data received from Stash hook.")
                 return
             STASH_DATA = json.loads(raw_data)
-            toml_path = f'{STASH_DATA.get("PluginDir")}/config.toml'
         except Exception as e:
             print(f"Failed to parse input JSON: {e}")
             return
