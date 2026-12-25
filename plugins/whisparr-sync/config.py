@@ -21,7 +21,7 @@ from stashapi.stashapp import StashInterface
 class PluginConfig(BaseModel):
     # Core
     WHISPARR_URL: str
-    WHISPARR_KEY: str
+    WHISPARR_KEY: str = Field(repr=False)  # keep it out of logged reprs
     STASHDB_ENDPOINT_SUBSTR: str = "stashdb.org"
 
     # Behavior
@@ -60,7 +60,8 @@ class PluginConfig(BaseModel):
     MAX_LOG_BODY: int = 1000
     MAX_PATH_LENGTH: int = 100
 
-    model_config = ConfigDict(extra="ignore")
+    # Validation errors are logged, and would otherwise quote the input.
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
     # ----------------------
     # Validators
@@ -193,7 +194,7 @@ def load_plugin_config(
         try:
             stash_config = stash_api.get_configuration()
             plugin_cfg = stash_config.get("plugins", {}).get("whisparr-sync", {})
-            stash_log.debug(f"SettingsFromUI: {plugin_cfg}")
+            stash_log.debug(f"SettingsFromUI: {safe_json_preview(plugin_cfg)}")
             merged.update(plugin_cfg)
         except Exception as e:
             stash_log.error(f"Failed to load Stash plugin settings: {e}")
