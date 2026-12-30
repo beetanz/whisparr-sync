@@ -3,18 +3,22 @@
 # Imports
 # =========================
 import argparse
+import contextlib
 import csv
 import errno
+import hashlib
 import json
 import logging
 import os
 import posixpath
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, Type,
+                    Union)
 
 from deps import ensure_dependencies
 
@@ -188,6 +192,54 @@ def safe_move(source: Path, target: Path) -> None:
     if not target.is_file() or source.exists():
         raise WhisparrError(f"Move of {source} to {target} could not be verified")
     logger.info("Moved %s -> %s", source, target)
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock on an open file without blocking."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def scene_lock(key: str, timeout: float, interval: float) -> Iterator[None]:
+    """Let only one plugin process at a time work on a Whisparr scene.
+
+    The OS drops the lock when its process exits, however it exits, so a
+    leftover lock file never blocks a later run. The file lives in the temp
+    folder, which every plugin process of one Stash can write to.
+    """
+    digest = hashlib.sha256(key.encode()).hexdigest()[:32]
+    path = os.path.join(tempfile.gettempdir(), f"whisparr-sync-{digest}.lock")
+    mode = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+    try:
+        # Without O_CREAT first: Linux can refuse it on another user's file in /tmp
+        fd = os.open(path, mode)
+    except FileNotFoundError:
+        fd = os.open(path, mode | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        waiting = False
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for another run to "
+                    f"finish syncing this scene"
+                )
+            if not waiting:
+                logger.info("Waiting for another run to finish syncing this scene")
+                waiting = True
+            time.sleep(interval)
+        yield
+    finally:
+        os.close(fd)  # also releases the lock
 
 
 # =========================
@@ -470,10 +522,21 @@ class WhisparrInterface:
         that already has one replaces (deletes) the old file. So this never
         imports over an existing file: it either confirms the existing file is
         the Stash file, or reports a Conflict. DRY_RUN makes no changes.
+        Runs for the same StashDB ID take turns.
         """
         if self.dry_run:
             logger.info("[DRY-RUN] Would process scene: %s", self.stash_scene.title)
+            self._sync_scene()
+            return
 
+        with scene_lock(
+            f"{self.url}|{str(self.stash_scene.stashdb_id).lower()}",
+            timeout=float(self.config.COMMAND_TIMEOUT),
+            interval=float(self.config.COMMAND_POLL_INTERVAL),
+        ):
+            self._sync_scene()
+
+    def _sync_scene(self) -> None:
         self.whisparr_scene = self.find_existing_scene()
         if not self.whisparr_scene:
             self.create_scene()
@@ -687,8 +750,8 @@ class WhisparrInterface:
         if plan.source is not None:
             safe_move(plan.source, plan.target)
         preview = self._find_preview(plan.target)
-        if preview is None:
-            logger.info("Whisparr already registered %s (its own scan)", plan.target)
+        if preview is None or self._is_registered(plan.target):
+            logger.info("Whisparr already registered %s", plan.target)
         else:
             command = self._execute_manual_import([preview])
             self._wait_for_command(command, "ManualImport")
@@ -721,6 +784,22 @@ class WhisparrInterface:
             )
             raise ManualImportError(f"Whisparr rejected {expected}: {reasons}")
         return preview
+
+    def _is_registered(self, target: Path) -> bool:
+        """Whether Whisparr already holds exactly `target`.
+
+        Asked again just before queuing an import, because importing over a
+        file Whisparr registered in the meantime would replace it.
+        """
+        files = self._distinct_movie_files()
+        if not files:
+            return False
+        if [self._to_local(f.path or "") for f in files] != [normalize_path(target)]:
+            raise ImportConflictError(
+                f"Whisparr registered another file while this run was working "
+                f"({', '.join(str(f.path) for f in files)}); not replacing it"
+            )
+        return True
 
     def _verify_import(
         self, target: Path, preview: Optional[ManualImportPreviewFile]
@@ -799,6 +878,9 @@ class WhisparrInterface:
     def _wait_for_movie_idle(self) -> None:
         """Wait until no queued/started Whisparr command targets this movie.
 
+        That includes imports, which list the movie per file, and a
+        RefreshMovie with no IDs, which refreshes the whole library.
+
         Adding a scene makes Whisparr run RefreshMovie (including a disk
         scan) in the background. Moving or importing during that scan can
         double-register the file, so let it finish first.
@@ -818,9 +900,13 @@ class WhisparrInterface:
                     continue
                 body = c.get("body") or {}
                 ids = list(body.get("movieIds") or [])
-                if body.get("movieId") is not None:
-                    ids.append(body["movieId"])
-                if movie_id in ids:
+                ids.append(body.get("movieId"))
+                ids += [f.get("movieId") for f in body.get("files") or []
+                        if isinstance(f, dict)]
+                refreshes_all = (
+                    c.get("name") == "RefreshMovie" and not body.get("movieIds")
+                )
+                if movie_id in ids or refreshes_all:
                     busy.append(f"{c.get('name')}#{c.get('id')}")
             if not busy:
                 return
