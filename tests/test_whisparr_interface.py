@@ -30,6 +30,7 @@ def _make_whisparr_scene(file_count=0):
     return WhisparrScene(
         title="Test Scene",
         id=42,
+        stashId="abc123",
         path=Path("/whisparr/scenes/test-scene"),
         statistics=WhisparrStatistics(movieFileCount=file_count, sizeOnDisk=0),
     )
@@ -65,6 +66,14 @@ class TestFindExistingScene:
         http.return_value = (200, [ws])
         result = iface.find_existing_scene()
         assert result == ws
+
+    @pytest.mark.parametrize("returned", ["other-id", None])
+    def test_refuses_a_scene_with_another_stash_id(self, returned):
+        ws = _make_whisparr_scene().model_copy(update={"stashId": returned})
+        iface, http = _make_interface()
+        http.return_value = (200, [ws])
+        with pytest.raises(WhisparrError, match="not touching it"):
+            iface.find_existing_scene()
 
     def test_returns_none_when_not_found(self):
         iface, http = _make_interface()
@@ -153,6 +162,13 @@ class TestGetDefaultQualityProfile:
         iface, http = _make_interface()
         http.return_value = (200, [{"id": 5, "name": "Other"}])
         assert iface.get_default_quality_profile() == 5
+
+    def test_unknown_configured_name_raises_and_lists_names(self):
+        iface, http = _make_interface()
+        iface.qualprofile = "HD-1080"
+        http.return_value = (200, [{"id": 5, "name": "Other"}])
+        with pytest.raises(WhisparrError, match="'HD-1080'.*Other"):
+            iface.get_default_quality_profile()
 
     def test_returns_1_when_no_profiles(self):
         iface, http = _make_interface()

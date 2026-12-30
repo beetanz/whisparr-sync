@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -119,19 +120,27 @@ def wait_for_file(path: Path, timeout: float = 5.0, interval: float = 0.05) -> b
     return True
 
 
+def _forward_slashes(path: Union[str, Path]) -> str:
+    """POSIX form of a path, including a Windows one read on Linux."""
+    text = Path(path).as_posix()
+    if re.match(r"[A-Za-z]:|\\\\", text):  # drive letter or UNC
+        text = text.replace("\\", "/")
+    return text
+
+
 def map_to_local_fs(path: Path, mappings: dict) -> Path:
     """
     Translate a server path into a local filesystem path using the mapping.
     Preserves full relative path including filename.
     Handles leading slashes and Windows/Unix normalization.
     """
-    path_str = Path(path).as_posix()  # keep forward slashes
+    path_str = _forward_slashes(path)
 
     # Longest matching prefix wins, so nested mappings behave predictably.
     best: Optional[Tuple[str, str]] = None
     for server_prefix, local_prefix in mappings.items():
-        server_prefix = Path(server_prefix).as_posix().rstrip("/")
-        local_prefix = Path(local_prefix).as_posix().rstrip("/")
+        server_prefix = _forward_slashes(server_prefix).rstrip("/")
+        local_prefix = _forward_slashes(local_prefix).rstrip("/")
         if path_str == server_prefix or path_str.startswith(server_prefix + "/"):
             if best is None or len(server_prefix) > len(best[0]):
                 best = (server_prefix, local_prefix)
@@ -172,7 +181,7 @@ def safe_move(source: Path, target: Path) -> None:
         )
     os.close(fd)
     try:
-        os.rename(source, target)
+        os.replace(source, target)  # rename() won't replace on Windows
     except OSError as e:
         try:
             if target.stat().st_size == 0:
@@ -303,6 +312,7 @@ class WhisparrScene(RetrievedModel):
     title: str
     id: int
     path: Path
+    stashId: Optional[str] = None
     statistics: WhisparrStatistics
 
     @field_validator("path", mode="before")
@@ -520,6 +530,12 @@ class WhisparrInterface:
         if len(scenes) != 1:
             logger.error("Whisparr returned %d scenes", len(scenes))
             return None
+        returned, wanted = scenes[0].stashId, self.stash_scene.stashdb_id
+        if (returned or "").lower() != (wanted or "").lower():
+            raise WhisparrError(
+                f"Asked Whisparr for StashDB ID {wanted} but got the scene for "
+                f"{returned}; not touching it"
+            )
         logger.info("Scene already exists in Whisparr: %s", scenes[0])
         return scenes[0]
 
@@ -657,6 +673,14 @@ class WhisparrInterface:
                 raise MoveRequiredError(
                     f"{src} is outside Whisparr's folder {movie_dir} and "
                     f"MOVE_FILES is off"
+                )
+            # An unmapped Windows path on Linux would be created as a folder
+            # here, taking the video with it.
+            unmapped_unc = os.name != "nt" and movie_dir.startswith("//")
+            if unmapped_unc or not os.path.isabs(movie_dir):
+                raise ManualImportError(
+                    f"Not moving {src}: Whisparr's folder {movie_dir} is not a "
+                    f"path on the Stash machine. Check PATH_MAPPING."
                 )
             return ImportPlan("import", primary, Path(target), source=Path(src))
         if target_exists:
@@ -977,12 +1001,24 @@ class WhisparrInterface:
         status, qps = self.http_json(
             method="GET", url=f"{self.url}/api/v3/qualityprofile", api_key=self.key
         )
-        any_id = next(
-            (item["id"] for item in qps if item["name"] == self.qualprofile), None
+        if not isinstance(qps, list):
+            raise WhisparrError(f"Unexpected quality profile response: {qps}")
+        for item in qps:
+            if item["name"] == self.qualprofile:
+                return int(item["id"])
+        if self.qualprofile != PluginConfig.model_fields["QUALITY_PROFILE"].default:
+            raise WhisparrError(
+                f"QUALITY_PROFILE is '{self.qualprofile}', which is not a "
+                f"quality profile in Whisparr (available: "
+                f"{[item['name'] for item in qps]})"
+            )
+        if not qps:
+            return 1
+        logger.warning(
+            "Whisparr has no '%s' quality profile; using '%s'",
+            self.qualprofile, qps[0]["name"],
         )
-        if any_id is None and qps:
-            any_id = qps[0]["id"]
-        return int(any_id or 1)
+        return int(qps[0]["id"])
 
     def get_default_root_folder(self) -> str:
         """Root folder for a new scene.
@@ -1201,13 +1237,23 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
         logger.error("Stash DB is empty! exiting")
         return
 
-    log_dir = Path(config.LOG_FILE_LOCATION) if config.LOG_FILE_LOCATION else Path(".")
+    log_dir = Path(config.LOG_FILE_LOCATION)
     bulk_results: Path = log_dir / "bulk_results.csv"
     no_stashdb_results: Path = log_dir / "no_stashdb.csv"  # I5
-    log_dir.mkdir(parents=True, exist_ok=True)
-    if fresh:
-        _archive_results(bulk_results)
-        _archive_results(no_stashdb_results)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        if fresh:
+            _archive_results(bulk_results)
+            _archive_results(no_stashdb_results)
+        with open(bulk_results, "a"):
+            pass
+    except OSError as e:
+        logger.error(
+            "Cannot write bulk results to %s: %s. Set LOG_FILE_LOCATION to a "
+            "writable folder.", bulk_results, e,
+        )
+        return
+    logger.info("Bulk results file: %s", bulk_results)
 
     # I2: skip scenes already recorded as Success
     already_done = _load_already_processed(bulk_results)

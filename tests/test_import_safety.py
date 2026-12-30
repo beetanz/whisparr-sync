@@ -138,7 +138,7 @@ class TestSafeMove:
     def test_failed_rename_removes_placeholder_and_keeps_source(self, env):
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
-        with patch("whisparr_sync.os.rename", side_effect=PermissionError("denied")):
+        with patch("whisparr_sync.os.replace", side_effect=PermissionError("denied")):
             with pytest.raises(PermissionError):
                 safe_move(src, dst)
         assert not dst.exists() and src.read_bytes() == b"A"
@@ -147,7 +147,7 @@ class TestSafeMove:
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
         exdev = OSError(errno.EXDEV, "Invalid cross-device link")
-        with patch("whisparr_sync.os.rename", side_effect=exdev):
+        with patch("whisparr_sync.os.replace", side_effect=exdev):
             with pytest.raises(WhisparrError, match="different filesystems"):
                 safe_move(src, dst)
         assert not dst.exists() and src.exists()
@@ -542,3 +542,30 @@ class TestLiveFindings:
         fake.movie_files.append(env.movie_file(other))
         with pytest.raises(ManualImportError, match="did not offer"):
             iface.import_file(plan)
+
+
+# ===========================================================================
+# Windows Whisparr paths seen from Linux
+# ===========================================================================
+class TestWindowsPaths:
+    @pytest.mark.parametrize("key", [r"D:\Media", "D:/Media", "D:\\Media\\"])
+    def test_drive_path_maps_with_either_slash(self, key):
+        result = map_to_local_fs(Path(r"D:\Media\Scene\a.mp4"), {key: "/mnt/media"})
+        assert result == Path("/mnt/media/Scene/a.mp4")
+
+    def test_unc_path_maps(self):
+        result = map_to_local_fs(Path(r"\\nas\media\a.mp4"), {r"\\nas\media": "/mnt"})
+        assert result == Path("/mnt/a.mp4")
+
+    @pytest.mark.parametrize("folder", [r"D:\Media\Scene", r"\\nas\media\Scene"])
+    def test_unmapped_windows_folder_never_moves(self, env, folder, monkeypatch):
+        monkeypatch.chdir(env.root)
+        src = env.file(env.stash / "a.mp4", b"A")
+        iface = env.iface(FakeWhisparr(), [src], move=True)
+        iface.whisparr_scene = WhisparrScene(
+            title="Scene", id=MOVIE_ID, path=Path(folder),
+            statistics=WhisparrStatistics(movieFileCount=0, sizeOnDisk=0),
+        )
+        with pytest.raises(ManualImportError, match="Not moving"):
+            iface.plan_import()
+        assert src.read_bytes() == b"A"
