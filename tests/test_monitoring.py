@@ -29,7 +29,7 @@ def _setup(tmp_path, *, exists=True, on_disk=True, in_folder=True,
         movie_files=[record] if registered else [],
     )
     scene = WhisparrScene(
-        title="Scene", id=MOVIE_ID, path=movie_dir,
+        title="Scene", id=MOVIE_ID, path=movie_dir, stashId="abc123",
         statistics={"movieFileCount": 0, "sizeOnDisk": 0},
     )
     added = [scene] if exists else []
