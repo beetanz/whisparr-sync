@@ -222,7 +222,7 @@ flowchart TD
 ---
 ## Development
 
-Unit tests (no Whisparr needed):
+Unit tests (no Whisparr needed; the startup test downloads packages from PyPI):
 
 ```bash
 pip install -r plugins/whisparr-sync/requirements.txt pytest
