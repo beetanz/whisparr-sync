@@ -311,17 +311,24 @@ def setup_logger(config, default_scene_id: int = 0) -> logging.Logger:
     # Determine log file path
     if config.LOG_FILE_ENABLE:
         log_file_path = config.LOG_FILE_LOCATION / "Whisparrsync.log"
-        log_file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
-        file_formatter = ColoredFormatter(
-            "%(asctime)s - %(levelname)s - %(message)s",
-            use_color=config.LOG_FILE_USE_COLOR,
-        )
-        file_handler.setFormatter(file_formatter)
-        file_handler.setLevel(
-            getattr(logging, config.LOG_FILE_LEVEL.upper(), logging.DEBUG)
-        )
-        logger.addHandler(file_handler)
+        try:
+            log_file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
+        except OSError as e:
+            # A log file is optional: sync without it rather than not at all.
+            stash_log.warning(
+                f"File logging is off, cannot write {log_file_path}: {e}"
+            )
+        else:
+            file_formatter = ColoredFormatter(
+                "%(asctime)s - %(levelname)s - %(message)s",
+                use_color=config.LOG_FILE_USE_COLOR,
+            )
+            file_handler.setFormatter(file_formatter)
+            file_handler.setLevel(
+                getattr(logging, config.LOG_FILE_LEVEL.upper(), logging.DEBUG)
+            )
+            logger.addHandler(file_handler)
 
     # Console handler
     if config.LOG_CONSOLE_ENABLE:
