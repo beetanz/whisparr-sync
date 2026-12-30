@@ -61,7 +61,7 @@ To install the Python packages yourself instead, run `pip install -r requirement
 | `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
-| `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
+| `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. Nothing is moved unless Whisparr's root folder exists as Stash sees it, and a moved file is put back if Whisparr doesn't offer it for import. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
 | `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Requires **Rename Scenes** to be enabled in Whisparr (Settings → Media Management); without it Whisparr reports nothing to rename. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
 | `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
 | `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. Must be an existing Whisparr root folder. If not set, the plugin uses the **first available root folder**. | `None` |
