@@ -24,10 +24,11 @@ Automated management of scene files, including:
 ---
 ## Requirements
 
-- Python 3.10+ (or tomli)
-- Pydantic
-- Requests
-- `stashapi` library (custom Stash API interface)
+- Python 3.10+
+- The packages in [`requirements.txt`](plugins/whisparr-sync/requirements.txt): `pydantic`, `requests` and `stashapp-tools` (plus `tomli` before Python 3.11)
+
+On startup the plugin installs any that are missing into a `.deps` folder inside the plugin folder, so it keeps working when you change or recreate the Stash Docker image. This needs `pip` and access to PyPI the first time. Delete `.deps` to reinstall.
+
 ---
 ## Installation
 
@@ -45,16 +46,10 @@ The index is built by `build_site.sh` and published to GitHub Pages by `.github/
 
 Manual Installation:
 
-1. Copy `whisparr-sync.py` and `whisparr-sync.yml` into your Stash plugins directory.  
-2. Install the required Python dependency:
+1. Copy the `plugins/whisparr-sync` folder into your Stash plugins directory.
+2. Restart or reload Stash to pick up the new plugin.
 
-   ```bash
-   pip install stashapp-tools
-   pip install pydantic
-   pip install tomli (Python<3.10)
-   ```
-
-3. Restart or reload Stash to pick up the new plugin.
+To install the Python packages yourself instead, run `pip install -r requirements.txt` in that folder.
 
 ---
 

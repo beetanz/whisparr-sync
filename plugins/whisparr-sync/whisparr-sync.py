@@ -16,6 +16,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
+from deps import ensure_dependencies
+
+if __name__ == "__main__":  # run by Stash; importing the module installs nothing
+    ensure_dependencies()
+
 import requests
 try:
     import tomllib as tomli  # Python 3.11+ stdlib
