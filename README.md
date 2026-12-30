@@ -17,6 +17,8 @@ Automated management of scene files, including:
 - Scenes containing **ignored tags** are **skipped entirely** — no API calls or file processing are performed.  
 - The scene's file is imported into Whisparr. Whisparr stores **one file per scene**, so for a Stash scene with several files only Stash's **primary file** is used; the others are left untouched.  
 - If the file is outside the Whisparr scene folder it is moved there first (`MOVE_FILES`). A move never overwrites an existing file.  
+- When the video is moved or renamed, subtitles (`.srt`, `.vtt`, with or without a language code) and funscripts named after it go with it. They are never overwritten; one that can't be moved is logged and left behind.  
+- After a move or rename the plugin asks Stash to scan the video's new folder, so the scene follows the file. **Add Whisparr's folder to Stash's library** (`Settings → Library`). If it isn't there, Stash can't see the file, and running **Clean** may remove the scene.  
 - **Existing Whisparr files are never replaced.** If Whisparr already has a file for the scene and it isn't the Stash file, the scene is reported as `Conflict` and nothing is changed. (Importing over an existing file makes Whisparr delete the old one.)  
 - After import the plugin checks Whisparr registered exactly that file, then optionally renames it.  
 - Detailed logging is provided for both console and file outputs.  
@@ -177,6 +179,7 @@ Combine either with `DRY_RUN` to preview first. Dry-run rows are recorded as `Dr
 8. Imports the file with one `ManualImport` command, matched to Whisparr's import preview by full path (after `PATH_MAPPING`), and waits for the command to finish.
 9. Checks Whisparr now holds exactly that file.
 10. If `WHISPARR_RENAME` is on, asks Whisparr which files need renaming, sends `RenameFiles` for those, waits, and checks the rename preview is empty afterwards. This also runs when the file was already imported, so a failed rename is retried.
+11. If the video is no longer where Stash had it, moves its subtitles and funscripts next to it and queues a Stash scan of that folder (twice, so that renamed subtitles are linked again).
 
 ---
 ## Workflow Example
