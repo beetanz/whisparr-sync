@@ -7,3 +7,4 @@ dev.toml
 logs/
 .coverage
 .pytest_cache/
+.deps/
