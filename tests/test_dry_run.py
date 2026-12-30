@@ -28,6 +28,7 @@ class TestDryRunMode:
         fake = FakeWhisparr(rootfolders=[{"path": "/whisparr"}])
         iface = _iface(fake)
         iface.find_existing_scene = MagicMock(return_value=None)
+        iface._require_primary_on_disk = MagicMock(return_value="/stash/file.mp4")
         iface.process_scene()
         assert fake.mutating_calls() == []
         assert iface.find_existing_scene.call_count == 1
