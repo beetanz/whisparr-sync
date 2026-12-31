@@ -195,6 +195,7 @@ class TestProcessScene:
         ws = _make_whisparr_scene()
         iface.find_existing_scene = MagicMock(return_value=ws)
         iface.create_scene = MagicMock()
+        iface._require_primary_on_disk = MagicMock(return_value="/x/a.mp4")
         plan = ImportPlan(action, StashFile(path=Path("/x/a.mp4")), Path("/x/a.mp4"))
         iface.plan_import = MagicMock(return_value=plan)
         iface.import_file = MagicMock()

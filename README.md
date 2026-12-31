@@ -99,7 +99,7 @@ In the Stash plugin settings, enter the mapping as `/media=/data`.
 | `WHISPARR_URL` | Base URL to your Whisparr instance. `http://` is added if no scheme is given; trailing slashes are removed. | `"localhost:6969"` |
 | `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
-| `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
+| `MONITORED` | When `true`, a movie is monitored once the plugin has imported its file. New movies are added unmonitored, so one reported as `NeedsMove` or failing to import is not searched for. An existing movie is only changed when a sync imports a file into it. | `True` |
 | `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. Nothing is moved unless Whisparr's root folder exists as Stash sees it, and a moved file is put back if Whisparr doesn't offer it for import. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
 | `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Requires **Rename Scenes** to be enabled in Whisparr (Settings → Media Management); without it Whisparr reports nothing to rename. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
 | `QUALITY_PROFILE` | Quality profile used for new movies. A name Whisparr doesn't have is an error; if there is no `Any` profile, the first one is used. | `"Any"` |
@@ -107,7 +107,7 @@ In the Stash plugin settings, enter the mapping as `/media=/data`.
 | `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
 | `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. In the Stash UI, a comma-separated list or a JSON array. | `[]` |
 | `PATH_MAPPING` | Whisparr path prefix → Stash path prefix, for setups where Stash and Whisparr see the same files at different paths (e.g. separate containers). See [Mappings](#mappings). | `{}` |
-| `DRY_RUN` | Log the planned create/move/import without doing any of it. Read-only Whisparr lookups still run, so conflicts and missing files are still reported. | `False` |
+| `DRY_RUN` | Log the planned create/move/import without doing any of it. Read-only Whisparr lookups still run, so conflicts and missing files are still reported. For a movie not yet in Whisparr, it cannot tell whether a move will be needed. | `False` |
 | `COMMAND_TIMEOUT` | Seconds to wait for Whisparr to finish an import or rename command before marking the scene `Failed`. The command may still finish in Whisparr. | `300` |
 | `COMMAND_POLL_INTERVAL` | Seconds between status checks while waiting for a command. | `2` |
 | `BULK_DELAY_SECONDS` | Pause between scenes during **Sync All Scenes**, to avoid overloading Whisparr. `0` disables it. | `0.1` |

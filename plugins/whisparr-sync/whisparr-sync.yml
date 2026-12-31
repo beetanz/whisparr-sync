@@ -32,7 +32,7 @@ settings:
     type: STRING
   MONITORED:
     displayName: Monitor after add
-    description: Mark the scene as monitored when synced
+    description: Mark the scene as monitored once its file is imported
     type: BOOLEAN
   MOVE_FILES:
     displayName: Move Files

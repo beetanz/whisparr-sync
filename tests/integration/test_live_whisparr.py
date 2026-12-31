@@ -147,11 +147,10 @@ def run(files, tags=(), **cfg):
     config = PluginConfig(
         WHISPARR_URL=URL,
         WHISPARR_KEY=KEY,
-        MONITORED=False,
         PATH_MAPPING={REMOTE_DATA: str(LOCAL_DATA)},
         COMMAND_TIMEOUT=120,
         COMMAND_POLL_INTERVAL=1,
-        **cfg,
+        **{"MONITORED": False, **cfg},
     )
     stash = MagicMock()
     stash.find_scene.return_value = {
@@ -309,3 +308,14 @@ def test_multi_file_scene_imports_primary_only(clean, videos):
     assert local(rec["path"]).stat().st_size == videos["a"].stat().st_size
     assert extra.exists(), "extra Stash files must be left alone"
     assert not primary.exists()
+
+
+def test_monitored_only_after_import(clean, videos):
+    src = stash_file(videos["a"])
+    files = [(src, src.stat().st_size)]
+
+    assert run(files, MONITORED=True, MOVE_FILES=False) == "NeedsMove"
+    assert whisparr_scene()["monitored"] is False
+
+    assert run(files, MONITORED=True, MOVE_FILES=True) == "Success"
+    assert whisparr_scene()["monitored"] is True

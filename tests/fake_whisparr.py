@@ -130,6 +130,9 @@ class FakeWhisparr:
             self._rename_calls += 1
             return 200, build(resp)
 
+        if method == "PUT" and path == "/api/v3/movie/editor":
+            return 202, []
+
         if method == "GET" and path == "/api/v3/rootfolder":
             return 200, self.rootfolders
 

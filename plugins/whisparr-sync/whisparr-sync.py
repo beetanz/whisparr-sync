@@ -619,6 +619,10 @@ class WhisparrInterface:
         imports over an existing file: it either confirms the existing file is
         the Stash file, or reports a Conflict. DRY_RUN makes no changes.
         Runs for the same StashDB ID take turns.
+
+        A scene is only added once its file is found on disk, and is added
+        unmonitored so Whisparr never searches for a file Stash already has.
+        MONITORED is applied after the import is verified.
         """
         if self.dry_run:
             logger.info("[DRY-RUN] Would process scene: %s", self.stash_scene.title)
@@ -634,13 +638,12 @@ class WhisparrInterface:
 
     def _sync_scene(self) -> None:
         self.whisparr_scene = self.find_existing_scene()
-        if not self.whisparr_scene:
+        created = not self.whisparr_scene
+        if created:
+            source = self._require_primary_on_disk()
             self.create_scene()
             if self.dry_run:
-                logger.info(
-                    "[DRY-RUN] Would import %s after creating the scene",
-                    self._primary_file().path,
-                )
+                self._log_new_scene_plan(source)
                 return
             self.whisparr_scene = self.find_existing_scene()
             if not self.whisparr_scene:
@@ -661,6 +664,11 @@ class WhisparrInterface:
                 self.import_file(plan)
             else:
                 logger.info("Already imported: %s", plan.target)
+
+            # An existing scene is only touched when this run gave it its file, so
+            # one unmonitored by hand stays that way on later syncs.
+            if self.monitored and (created or plan.action == "import"):
+                self.monitor_scene()
 
             if self.rename:
                 self.rename_files()
@@ -738,13 +746,10 @@ class WhisparrInterface:
             title=self.stash_scene.title,
             foreignId=stashdb_id,
             stashId=stashdb_id,
-            monitored=self.monitored,
+            monitored=False,
             qualityProfileId=self.get_default_quality_profile(),
             rootFolderPath=root_folder,
-            addOptions={
-                "monitor": "movieOnly" if self.monitored else "none",
-                "searchForMovie": False,
-            },
+            addOptions={"monitor": "none", "searchForMovie": False},
         )
 
         status, scene = self.http_json(
@@ -764,6 +769,16 @@ class WhisparrInterface:
             msg = f"Failed to add movie '{self.stash_scene.title}': {scene}"
             logger.error(msg)
             raise WhisparrError(msg)
+
+    def monitor_scene(self) -> None:
+        assert self.whisparr_scene is not None
+        self.http_json(
+            method="PUT",
+            url=f"{self.url}/api/v3/movie/editor",
+            api_key=self.key,
+            body={"movieIds": [self.whisparr_scene.id], "monitored": True},
+        )
+        logger.info("Monitoring '%s' in Whisparr", self.stash_scene.title)
 
     # ----------------------------------------------------------------
     # Planning (read-only)
@@ -786,6 +801,12 @@ class WhisparrInterface:
                 files[0].path,
             )
         return files[0]
+
+    def _require_primary_on_disk(self) -> str:
+        src = normalize_path(self._primary_file().path)
+        if not os.path.isfile(src):
+            raise ManualImportError(f"Stash file not found on disk: {src}")
+        return src
 
     def _match_existing(self, movie_file: MovieFile) -> Optional[StashFile]:
         """Which Stash file (if any) is the file Whisparr already holds."""
@@ -901,6 +922,19 @@ class WhisparrInterface:
                 f"can reach Whisparr's folder."
             )
 
+    def _log_new_scene_plan(self, source: str) -> None:
+        # Whisparr picks the scene's folder when it is added, so whether a
+        # move is needed isn't known yet.
+        logger.info("[DRY-RUN] Would import %s after creating the scene", source)
+        if not self.move:
+            logger.info(
+                "[DRY-RUN] A move may be needed: MOVE_FILES is off, so this "
+                "will be NeedsMove unless the file is already in the scene's "
+                "Whisparr folder"
+            )
+        if self.monitored:
+            logger.info("[DRY-RUN] Would monitor the scene after the import")
+
     def _log_plan(self, plan: ImportPlan) -> None:
         if plan.action == "already_imported":
             logger.info("[DRY-RUN] Already imported: %s", plan.target)
@@ -910,6 +944,8 @@ class WhisparrInterface:
             for companion, _ in companion_files(plan.source):
                 logger.info("[DRY-RUN] Would move %s with it", companion)
         logger.info("[DRY-RUN] Would import %s", plan.target)
+        if self.monitored:
+            logger.info("[DRY-RUN] Would monitor the scene after the import")
         if self.rename:
             logger.info("[DRY-RUN] Would rename files Whisparr flags after import")
 
