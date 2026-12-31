@@ -251,6 +251,89 @@ def scene_lock(key: str, timeout: float, interval: float) -> Iterator[None]:
         os.close(fd)  # also releases the lock
 
 
+# Subtitles (with an optional language code) and funscripts (with an optional
+# axis name), matched against what follows the video's name.
+COMPANION_SUFFIX = re.compile(
+    r"(\.[a-z]{2,3})?\.(srt|vtt)|(\.[^.]+)?\.funscript", re.IGNORECASE
+)
+VIDEO_EXTENSIONS = frozenset(
+    ".3gp .asf .avi .f4v .flv .m2ts .m4v .mkv .mov .mp4 .mpeg .mpg .rm .rmvb "
+    ".ts .webm .wmv".split()
+)
+
+
+def companion_files(video: Path) -> List[Tuple[Path, str]]:
+    """Subtitles and funscripts that belong to `video`, each with the part of
+    its name after the video's name (".en.srt").
+
+    A file another video in the folder has an equal or better claim to is left
+    out: "movie.srt" is shared with "movie.mkv", and "movie.part2.funscript"
+    belongs to "movie.part2.mp4".
+    """
+    if not video.parent.is_dir():
+        return []
+    entries = sorted(video.parent.iterdir())
+    other_stems = [
+        e.stem for e in entries
+        if e.suffix.lower() in VIDEO_EXTENSIONS and e.name != video.name
+    ]
+    found = []
+    for entry in entries:
+        if not entry.name.startswith(video.stem + ".") or not entry.is_file():
+            continue
+        suffix = entry.name[len(video.stem):]
+        if not COMPANION_SUFFIX.fullmatch(suffix):
+            continue
+        if any(
+            len(stem) >= len(video.stem) and entry.name.startswith(stem + ".")
+            for stem in other_stems
+        ):
+            continue
+        found.append((entry, suffix))
+    return found
+
+
+def move_companions(old_video: Path, new_video: Path) -> None:
+    """Move a relocated video's subtitles and funscripts to sit next to it.
+
+    Never overwrites. A file that can't be moved is logged and left where it
+    is: the video is already in its new place.
+    """
+    try:
+        for source, suffix in companion_files(old_video):
+            target = new_video.parent / (new_video.stem + suffix)
+            try:
+                safe_move(source, target)
+            except (WhisparrError, OSError) as e:
+                logger.warning("Left behind %s: %s", source, e)
+    except OSError as e:
+        logger.warning("Could not look for files next to %s: %s", old_video, e)
+
+
+def rescan_folder(stash: StashInterface, folder: str) -> None:
+    """Ask Stash to scan the folder a scene's file was moved or renamed in, so
+    it follows the file. Problems are logged: the files are already in place.
+    """
+    try:
+        general = stash.get_configuration("general { stashes { path } }")["general"]
+        libraries = [normalize_path(s["path"]) for s in general["stashes"]]
+        if not any(is_within(folder, library) for library in libraries):
+            logger.warning(
+                "%s is not in a Stash library, so Stash can't follow the file. "
+                "Add Whisparr's folder to Stash's library and scan BEFORE running "
+                "Clean, or Clean may remove the scene.",
+                folder,
+            )
+            return
+        # Queued twice: the first scan moves the scene to its new path, and only
+        # a later one links subtitles that were renamed along with the video.
+        for _ in range(2):
+            stash.metadata_scan(paths=[folder])
+        logger.info("Queued Stash scan of %s", folder)
+    except Exception as e:
+        logger.warning("Could not start a Stash scan of %s: %s", folder, e)
+
+
 # =========================
 # Pydantic Models
 # =========================
@@ -524,6 +607,9 @@ class WhisparrInterface:
         self.config: "PluginConfig" = config
         self.filenames: List[StashFile] = stash_scene.files
         self.dry_run: bool = config.DRY_RUN
+        # Folder Stash needs to scan because the video moved or was renamed
+        self.moved_to: Optional[str] = None
+        self.rename_sent = False
 
     def process_scene(self) -> None:
         """Find or create the scene in Whisparr, import its file, rename.
@@ -570,15 +656,44 @@ class WhisparrInterface:
             self._log_plan(plan)
             return
 
-        if plan.action == "import":
-            self.import_file(plan)
-        else:
-            logger.info("Already imported: %s", plan.target)
+        try:
+            if plan.action == "import":
+                self.import_file(plan)
+            else:
+                logger.info("Already imported: %s", plan.target)
 
-        if self.rename:
-            self.rename_files()
-        elif plan.action == "import":
-            self._queue_command("RefreshMovie")
+            if self.rename:
+                self.rename_files()
+            elif plan.action == "import":
+                self._queue_command("RefreshMovie")
+        finally:
+            # Also after a failure: the video may already have been moved.
+            self._follow_video(plan)
+
+    def _follow_video(self, plan: ImportPlan) -> None:
+        """If the video left the path Stash knows, bring its subtitles and
+        funscripts along and note the folder for Stash to scan."""
+        old = Path(normalize_path(plan.stash_file.path))
+        if old.exists():
+            return
+        current = plan.target
+        if self.rename_sent and not current.exists():
+            try:
+                files = self._distinct_movie_files()
+            except WhisparrError as e:
+                logger.warning("Could not look up the renamed file: %s", e)
+                return
+            if len(files) != 1:
+                return
+            current = Path(self._to_local(files[0].path or ""))
+        if not current.is_file():
+            return
+        # `target` too: an earlier run may have moved them that far.
+        for previous in (old, plan.target):
+            if previous != current and not previous.exists():
+                move_companions(previous, current)
+        if current != old:
+            self.moved_to = current.parent.as_posix()
 
     def find_existing_scene(self) -> Optional[WhisparrScene]:
         status, scenes = self.http_json(
@@ -792,6 +907,8 @@ class WhisparrInterface:
             return
         if plan.source:
             logger.info("[DRY-RUN] Would move %s -> %s", plan.source, plan.target)
+            for companion, _ in companion_files(plan.source):
+                logger.info("[DRY-RUN] Would move %s with it", companion)
         logger.info("[DRY-RUN] Would import %s", plan.target)
         if self.rename:
             logger.info("[DRY-RUN] Would rename files Whisparr flags after import")
@@ -926,6 +1043,7 @@ class WhisparrInterface:
         command = self._post_command(
             RenameCommand(movieId=self.whisparr_scene.id, files=file_ids)
         )
+        self.rename_sent = True
         self._wait_for_command(command, "RenameFiles")
 
         # The rename service logs per-file failures without failing the
@@ -1323,6 +1441,9 @@ def process_single_scene(config, scene_id):
     except Exception as e:
         logger.exception(f"Unexpected error during scene processing: {e}")
         return "Failed"
+    finally:
+        if whisparr.moved_to:
+            rescan_folder(stash, whisparr.moved_to)
     # Not "Success": bulk resume skips Success rows, so a dry run must not
     # mark scenes as done.
     return "DryRun" if config.DRY_RUN else "Success"
