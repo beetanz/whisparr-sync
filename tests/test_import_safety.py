@@ -468,6 +468,23 @@ class TestStrandedMoves:
             env.iface(http, [src]).process_scene()
         assert src.read_bytes() == b"A"
 
+    def test_another_file_registered_during_the_run_moves_the_file_back(self, env):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr(previews=[env.preview(env.movie / "a.mp4")])
+        iface = env.iface(fake, [src])
+        find_preview = iface._find_preview
+
+        def find_then_register_another(target):
+            preview = find_preview(target)
+            fake.movie_files.append(env.movie_file(env.movie / "other.mp4"))
+            return preview
+
+        iface._find_preview = find_then_register_another
+        with pytest.raises(ImportConflictError, match="registered another file"):
+            iface.process_scene()
+        assert src.read_bytes() == b"A" and not (env.movie / "a.mp4").exists()
+        assert fake.posted("ManualImport") == []
+
     def test_failed_move_back_keeps_the_original_error(self, env, caplog):
         src = env.file(env.stash / "a.mp4", b"A")
         fake = FakeWhisparr()
