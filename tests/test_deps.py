@@ -1,4 +1,5 @@
 """Tests for installing missing packages at startup (pip itself is faked)."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,8 @@ def test_installs_only_what_is_missing_into_the_plugin_folder(plugin_dir):
     command = (target / "installed").read_text()
     assert "pydantic>=2.12,<3" in command and "requests" not in command
     assert sys.path[0] == str(target)
+    if os.name == "posix":  # readable if Stash later runs as another user
+        assert target.stat().st_mode & 0o777 == 0o755
 
 
 def test_failed_install_exits_and_keeps_nothing(plugin_dir, capsys):
@@ -54,6 +57,7 @@ def test_failed_install_exits_and_keeps_nothing(plugin_dir, capsys):
     assert list((plugin_dir / ".deps").iterdir()) == []
     err = capsys.readouterr().err
     assert "no network" in err and "'pydantic>=2.12,<3'" in err
+    assert "docker exec -u 0" in err  # a non-root user can't install system-wide
 
 
 def test_shipped_requirements_are_all_recognised():

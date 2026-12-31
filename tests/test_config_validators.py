@@ -79,6 +79,35 @@ class TestNormalizeIgnoreTags:
         cfg = PluginConfig(**{**BASE, "IGNORE_TAGS": '"tag1"'})
         assert isinstance(cfg.IGNORE_TAGS, list)
 
+    @pytest.mark.parametrize("tag", ["2160", "true", "null", "1.5"])
+    def test_lone_tag_that_is_valid_json_stays_one_tag(self, tag):
+        cfg = PluginConfig(**{**BASE, "IGNORE_TAGS": tag})
+        assert cfg.IGNORE_TAGS == [tag]
+
+
+class TestSettingsKeptOrDefaulted:
+    def test_root_folder_is_not_resolved(self):
+        cfg = PluginConfig(**{**BASE, "ROOT_FOLDER": "/data/../media"})
+        assert cfg.ROOT_FOLDER == "/data/../media"
+
+    def test_empty_endpoint_substring_uses_default(self):
+        cfg = PluginConfig(**{**BASE, "STASHDB_ENDPOINT_SUBSTR": " "})
+        assert cfg.STASHDB_ENDPOINT_SUBSTR == "stashdb.org"
+
+
+class TestResolveLogLocation:
+    def test_relative_is_next_to_stash_config(self):
+        from pathlib import Path
+        from config import resolve_log_location
+        data = {"server_connection": {"Dir": "/root/.stash"}}
+        assert resolve_log_location(Path("logs"), data) == Path("/root/.stash/logs")
+
+    def test_absolute_is_kept(self):
+        from pathlib import Path
+        from config import resolve_log_location
+        data = {"server_connection": {"Dir": "/root/.stash"}}
+        assert resolve_log_location(Path("/var/log/w"), data) == Path("/var/log/w")
+
 
 class TestNormalizePaths:
     def test_empty_string_root_folder_returns_none(self):
@@ -92,7 +121,7 @@ class TestNormalizePaths:
     def test_valid_path_resolved(self):
         from pathlib import Path
         cfg = PluginConfig(**{**BASE, "ROOT_FOLDER": "/data/scenes"})
-        assert cfg.ROOT_FOLDER == Path("/data/scenes")
+        assert cfg.ROOT_FOLDER == "/data/scenes"
 
     def test_tilde_in_log_location_expanded(self):
         cfg = PluginConfig(**{**BASE, "LOG_FILE_LOCATION": "~/logs"})
@@ -102,7 +131,7 @@ class TestNormalizePaths:
     def test_empty_log_location_uses_default(self, value):
         from pathlib import Path
         cfg = PluginConfig(**{**BASE, "LOG_FILE_LOCATION": value})
-        assert cfg.LOG_FILE_LOCATION == Path("./logs").resolve()
+        assert cfg.LOG_FILE_LOCATION == Path("whisparr-sync-logs")
 
 
 class TestShippedConfig:

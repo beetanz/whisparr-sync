@@ -7,7 +7,8 @@ The container mounts WHISPARR_IT_LOCAL_DATA at /data, so PATH_MAPPING
 {"/data": WHISPARR_IT_LOCAL_DATA} is exercised for real.
 
 Each test deletes every scene (and its files) first: use a throwaway
-Whisparr only.
+Whisparr only. To confirm that it is one, the tests stop unless
+WHISPARR_IT_LOCAL_DATA contains a .whisparr-it-throwaway file.
 """
 import os
 import shutil
@@ -50,6 +51,18 @@ def api(method, path, **kw):
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+def require_throwaway():
+    """Stop the whole run before anything can delete a real library."""
+    marker = LOCAL_DATA / ".whisparr-it-throwaway"
+    if not marker.is_file():
+        pytest.exit(f"Refusing to run live tests: {marker} does not exist. These "
+                    f"tests delete every scene and file in {URL}.", returncode=1)
+    others = [m for m in api("GET", "movie") if m.get("stashId") != STASH_ID]
+    if others:
+        pytest.exit(f"Refusing to run live tests: {URL} has {len(others)} scene(s) "
+                    f"other than the test scene.", returncode=1)
+
+
 @pytest.fixture(scope="session")
 def whisparr():
     deadline = time.monotonic() + 180
@@ -61,6 +74,7 @@ def whisparr():
             if time.monotonic() > deadline:
                 raise
             time.sleep(2)
+    require_throwaway()
     print(f"Whisparr {status['version']} ({status.get('branch')})")
 
     (LOCAL_DATA / "whisparr").mkdir(parents=True, exist_ok=True)
