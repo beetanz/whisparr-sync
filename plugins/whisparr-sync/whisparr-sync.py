@@ -501,6 +501,8 @@ class WhisparrInterface:
 
         self._wait_for_movie_idle()
         plan = self.plan_import()
+        if plan.source is not None:
+            self._check_move_destination(plan.source)
         if self.dry_run:
             self._log_plan(plan)
             return
@@ -693,6 +695,34 @@ class WhisparrInterface:
             )
         raise ManualImportError(f"Stash file not found on disk: {src}")
 
+    def _check_move_destination(self, source: Path) -> None:
+        """Refuse a move unless Whisparr's root folder exists where Stash looks.
+
+        A missing root folder means the two see different paths. Creating it
+        would put the file somewhere Whisparr can't see.
+        """
+        assert self.whisparr_scene is not None
+        movie_dir = self._to_local(self.whisparr_scene.path)
+        _status, rfs = self.http_json(
+            method="GET", url=f"{self.url}/api/v3/rootfolder", api_key=self.key
+        )
+        if not isinstance(rfs, list):
+            raise WhisparrError(f"Unexpected root folder API response: {rfs}")
+        roots = [self._to_local(rf["path"]) for rf in rfs if rf.get("path")]
+        holding = [root for root in roots if is_within(movie_dir, root)]
+        if not holding:
+            raise ManualImportError(
+                f"Not moving {source}: {movie_dir} is not inside any Whisparr "
+                f"root folder ({roots}). Check PATH_MAPPING."
+            )
+        root = max(holding, key=len)
+        if not os.path.isdir(root):
+            raise ManualImportError(
+                f"Not moving {source}: Whisparr's root folder {root} does not "
+                f"exist on the Stash machine. Check PATH_MAPPING and that Stash "
+                f"can reach Whisparr's folder."
+            )
+
     def _log_plan(self, plan: ImportPlan) -> None:
         if plan.action == "already_imported":
             logger.info("[DRY-RUN] Already imported: %s", plan.target)
@@ -707,16 +737,49 @@ class WhisparrInterface:
     # Import (mutating)
     # ----------------------------------------------------------------
     def import_file(self, plan: ImportPlan) -> None:
-        """Move if needed, import the one file, and verify Whisparr has it."""
+        """Move if needed, import the one file, and verify Whisparr has it.
+
+        A file moved here is moved back if Whisparr turns out not to see it or
+        won't offer it for import.
+        """
+        new_dirs: List[Path] = []  # deepest first
         if plan.source is not None:
+            new_dirs = [d for d in plan.target.parents if not d.exists()]
             safe_move(plan.source, plan.target)
-        preview = self._find_preview(plan.target)
+        try:
+            preview = self._find_preview(plan.target)
+        except Exception:
+            if plan.source is not None:
+                self._undo_move(plan.source, plan.target, new_dirs)
+            raise
         if preview is None:
             logger.info("Whisparr already registered %s (its own scan)", plan.target)
         else:
             command = self._execute_manual_import([preview])
             self._wait_for_command(command, "ManualImport")
         self._verify_import(plan.target, preview)
+
+    def _undo_move(self, source: Path, target: Path, new_dirs: List[Path]) -> None:
+        """Put a moved file back, unless Whisparr holds it where it is now.
+
+        Logs instead of raising, so the caller's error is the one reported.
+        """
+        try:
+            expected = normalize_path(target)
+            if any(
+                self._to_local(f.path or "") == expected
+                for f in self._distinct_movie_files()
+            ):
+                return
+            safe_move(target, source)
+        except (OSError, WhisparrError) as e:
+            logger.error("Could not move %s back to %s: %s", target, source, e)
+            return
+        for d in new_dirs:
+            try:
+                d.rmdir()
+            except OSError:
+                break
 
     def _find_preview(self, target: Path) -> Optional[ManualImportPreviewFile]:
         """The import candidate for `target`, or None if Whisparr already
