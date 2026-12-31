@@ -5,6 +5,7 @@ name: Live Whisparr
 # run uses the floating v3 tag to catch upstream API changes early.
 
 on:
+  workflow_call:  # deploy.yml runs this before publishing
   push:
     branches: [main]
   pull_request:
@@ -60,6 +61,7 @@ jobs:
         run: |
           WIT="$RUNNER_TEMP/wit"
           mkdir -p "$WIT/config" "$WIT/data"
+          touch "$WIT/data/.whisparr-it-throwaway"
           cp tests/integration/whisparr-config.xml "$WIT/config/config.xml"
           docker run -d --name whisparr-it -p 6969:6969 \
             -e PUID="$(id -u)" -e PGID="$(id -g)" -e TZ=Etc/UTC \

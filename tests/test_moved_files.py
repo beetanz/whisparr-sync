@@ -70,7 +70,8 @@ def _interface(tmp_path, rename_to=None, move=True, rename=True, dry_run=False):
     rename_previews = [[]]
     if rename_to:
         rename_previews = [[{"movieId": MOVIE_ID, "movieFileId": 500}], []]
-    fake = FakeWhisparr(previews=previews, rename_previews=rename_previews)
+    fake = FakeWhisparr(previews=previews, rename_previews=rename_previews,
+                        rootfolders=[{"path": str(movie_dir.parent)}])
 
     def http(method, url, api_key, body=None, **kw):
         status, data = fake(method, url, api_key, body=body, **kw)

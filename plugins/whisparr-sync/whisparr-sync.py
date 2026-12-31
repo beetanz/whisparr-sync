@@ -3,19 +3,23 @@
 # Imports
 # =========================
 import argparse
+import contextlib
 import csv
 import errno
+import hashlib
 import json
 import logging
 import os
 import posixpath
 import re
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, Type,
+                    Union)
 
 from deps import ensure_dependencies
 
@@ -120,19 +124,27 @@ def wait_for_file(path: Path, timeout: float = 5.0, interval: float = 0.05) -> b
     return True
 
 
+def _forward_slashes(path: Union[str, Path]) -> str:
+    """POSIX form of a path, including a Windows one read on Linux."""
+    text = Path(path).as_posix()
+    if re.match(r"[A-Za-z]:|\\\\", text):  # drive letter or UNC
+        text = text.replace("\\", "/")
+    return text
+
+
 def map_to_local_fs(path: Path, mappings: dict) -> Path:
     """
     Translate a server path into a local filesystem path using the mapping.
     Preserves full relative path including filename.
     Handles leading slashes and Windows/Unix normalization.
     """
-    path_str = Path(path).as_posix()  # keep forward slashes
+    path_str = _forward_slashes(path)
 
     # Longest matching prefix wins, so nested mappings behave predictably.
     best: Optional[Tuple[str, str]] = None
     for server_prefix, local_prefix in mappings.items():
-        server_prefix = Path(server_prefix).as_posix().rstrip("/")
-        local_prefix = Path(local_prefix).as_posix().rstrip("/")
+        server_prefix = _forward_slashes(server_prefix).rstrip("/")
+        local_prefix = _forward_slashes(local_prefix).rstrip("/")
         if path_str == server_prefix or path_str.startswith(server_prefix + "/"):
             if best is None or len(server_prefix) > len(best[0]):
                 best = (server_prefix, local_prefix)
@@ -173,7 +185,7 @@ def safe_move(source: Path, target: Path) -> None:
         )
     os.close(fd)
     try:
-        os.rename(source, target)
+        os.replace(source, target)  # rename() won't replace on Windows
     except OSError as e:
         try:
             if target.stat().st_size == 0:
@@ -189,6 +201,54 @@ def safe_move(source: Path, target: Path) -> None:
     if not target.is_file() or source.exists():
         raise WhisparrError(f"Move of {source} to {target} could not be verified")
     logger.info("Moved %s -> %s", source, target)
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock on an open file without blocking."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def scene_lock(key: str, timeout: float, interval: float) -> Iterator[None]:
+    """Let only one plugin process at a time work on a Whisparr scene.
+
+    The OS drops the lock when its process exits, however it exits, so a
+    leftover lock file never blocks a later run. The file lives in the temp
+    folder, which every plugin process of one Stash can write to.
+    """
+    digest = hashlib.sha256(key.encode()).hexdigest()[:32]
+    path = os.path.join(tempfile.gettempdir(), f"whisparr-sync-{digest}.lock")
+    mode = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+    try:
+        # Without O_CREAT first: Linux can refuse it on another user's file in /tmp
+        fd = os.open(path, mode)
+    except FileNotFoundError:
+        fd = os.open(path, mode | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        waiting = False
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise WhisparrError(
+                    f"Timed out after {timeout:g}s waiting for another run to "
+                    f"finish syncing this scene"
+                )
+            if not waiting:
+                logger.info("Waiting for another run to finish syncing this scene")
+                waiting = True
+            time.sleep(interval)
+        yield
+    finally:
+        os.close(fd)  # also releases the lock
 
 
 # Subtitles (with an optional language code) and funscripts (with an optional
@@ -387,6 +447,7 @@ class WhisparrScene(RetrievedModel):
     title: str
     id: int
     path: Path
+    stashId: Optional[str] = None
     statistics: WhisparrStatistics
 
     @field_validator("path", mode="before")
@@ -557,10 +618,21 @@ class WhisparrInterface:
         that already has one replaces (deletes) the old file. So this never
         imports over an existing file: it either confirms the existing file is
         the Stash file, or reports a Conflict. DRY_RUN makes no changes.
+        Runs for the same StashDB ID take turns.
         """
         if self.dry_run:
             logger.info("[DRY-RUN] Would process scene: %s", self.stash_scene.title)
+            self._sync_scene()
+            return
 
+        with scene_lock(
+            f"{self.url}|{str(self.stash_scene.stashdb_id).lower()}",
+            timeout=float(self.config.COMMAND_TIMEOUT),
+            interval=float(self.config.COMMAND_POLL_INTERVAL),
+        ):
+            self._sync_scene()
+
+    def _sync_scene(self) -> None:
         self.whisparr_scene = self.find_existing_scene()
         if not self.whisparr_scene:
             self.create_scene()
@@ -578,6 +650,8 @@ class WhisparrInterface:
 
         self._wait_for_movie_idle()
         plan = self.plan_import()
+        if plan.source is not None:
+            self._check_move_destination(plan.source)
         if self.dry_run:
             self._log_plan(plan)
             return
@@ -636,6 +710,12 @@ class WhisparrInterface:
         if len(scenes) != 1:
             logger.error("Whisparr returned %d scenes", len(scenes))
             return None
+        returned, wanted = scenes[0].stashId, self.stash_scene.stashdb_id
+        if (returned or "").lower() != (wanted or "").lower():
+            raise WhisparrError(
+                f"Asked Whisparr for StashDB ID {wanted} but got the scene for "
+                f"{returned}; not touching it"
+            )
         logger.info("Scene already exists in Whisparr: %s", scenes[0])
         return scenes[0]
 
@@ -774,6 +854,14 @@ class WhisparrInterface:
                     f"{src} is outside Whisparr's folder {movie_dir} and "
                     f"MOVE_FILES is off"
                 )
+            # An unmapped Windows path on Linux would be created as a folder
+            # here, taking the video with it.
+            unmapped_unc = os.name != "nt" and movie_dir.startswith("//")
+            if unmapped_unc or not os.path.isabs(movie_dir):
+                raise ManualImportError(
+                    f"Not moving {src}: Whisparr's folder {movie_dir} is not a "
+                    f"path on the Stash machine. Check PATH_MAPPING."
+                )
             return ImportPlan("import", primary, Path(target), source=Path(src))
         if target_exists:
             # Moved on an earlier run; Stash hasn't rescanned yet.
@@ -784,6 +872,34 @@ class WhisparrInterface:
                 f"(missing from its Stash path; size differs or unknown)"
             )
         raise ManualImportError(f"Stash file not found on disk: {src}")
+
+    def _check_move_destination(self, source: Path) -> None:
+        """Refuse a move unless Whisparr's root folder exists where Stash looks.
+
+        A missing root folder means the two see different paths. Creating it
+        would put the file somewhere Whisparr can't see.
+        """
+        assert self.whisparr_scene is not None
+        movie_dir = self._to_local(self.whisparr_scene.path)
+        _status, rfs = self.http_json(
+            method="GET", url=f"{self.url}/api/v3/rootfolder", api_key=self.key
+        )
+        if not isinstance(rfs, list):
+            raise WhisparrError(f"Unexpected root folder API response: {rfs}")
+        roots = [self._to_local(rf["path"]) for rf in rfs if rf.get("path")]
+        holding = [root for root in roots if is_within(movie_dir, root)]
+        if not holding:
+            raise ManualImportError(
+                f"Not moving {source}: {movie_dir} is not inside any Whisparr "
+                f"root folder ({roots}). Check PATH_MAPPING."
+            )
+        root = max(holding, key=len)
+        if not os.path.isdir(root):
+            raise ManualImportError(
+                f"Not moving {source}: Whisparr's root folder {root} does not "
+                f"exist on the Stash machine. Check PATH_MAPPING and that Stash "
+                f"can reach Whisparr's folder."
+            )
 
     def _log_plan(self, plan: ImportPlan) -> None:
         if plan.action == "already_imported":
@@ -801,16 +917,50 @@ class WhisparrInterface:
     # Import (mutating)
     # ----------------------------------------------------------------
     def import_file(self, plan: ImportPlan) -> None:
-        """Move if needed, import the one file, and verify Whisparr has it."""
+        """Move if needed, import the one file, and verify Whisparr has it.
+
+        A file moved here is moved back if Whisparr turns out not to see it or
+        won't offer it for import.
+        """
+        new_dirs: List[Path] = []  # deepest first
         if plan.source is not None:
+            new_dirs = [d for d in plan.target.parents if not d.exists()]
             safe_move(plan.source, plan.target)
-        preview = self._find_preview(plan.target)
-        if preview is None:
-            logger.info("Whisparr already registered %s (its own scan)", plan.target)
+        try:
+            preview = self._find_preview(plan.target)
+            registered = preview is None or self._is_registered(plan.target)
+        except Exception:
+            if plan.source is not None:
+                self._undo_move(plan.source, plan.target, new_dirs)
+            raise
+        if registered:
+            logger.info("Whisparr already registered %s", plan.target)
         else:
             command = self._execute_manual_import([preview])
             self._wait_for_command(command, "ManualImport")
         self._verify_import(plan.target, preview)
+
+    def _undo_move(self, source: Path, target: Path, new_dirs: List[Path]) -> None:
+        """Put a moved file back, unless Whisparr holds it where it is now.
+
+        Logs instead of raising, so the caller's error is the one reported.
+        """
+        try:
+            expected = normalize_path(target)
+            if any(
+                self._to_local(f.path or "") == expected
+                for f in self._distinct_movie_files()
+            ):
+                return
+            safe_move(target, source)
+        except (OSError, WhisparrError) as e:
+            logger.error("Could not move %s back to %s: %s", target, source, e)
+            return
+        for d in new_dirs:
+            try:
+                d.rmdir()
+            except OSError:
+                break
 
     def _find_preview(self, target: Path) -> Optional[ManualImportPreviewFile]:
         """The import candidate for `target`, or None if Whisparr already
@@ -839,6 +989,22 @@ class WhisparrInterface:
             )
             raise ManualImportError(f"Whisparr rejected {expected}: {reasons}")
         return preview
+
+    def _is_registered(self, target: Path) -> bool:
+        """Whether Whisparr already holds exactly `target`.
+
+        Asked again just before queuing an import, because importing over a
+        file Whisparr registered in the meantime would replace it.
+        """
+        files = self._distinct_movie_files()
+        if not files:
+            return False
+        if [self._to_local(f.path or "") for f in files] != [normalize_path(target)]:
+            raise ImportConflictError(
+                f"Whisparr registered another file while this run was working "
+                f"({', '.join(str(f.path) for f in files)}); not replacing it"
+            )
+        return True
 
     def _verify_import(
         self, target: Path, preview: Optional[ManualImportPreviewFile]
@@ -918,6 +1084,9 @@ class WhisparrInterface:
     def _wait_for_movie_idle(self) -> None:
         """Wait until no queued/started Whisparr command targets this movie.
 
+        That includes imports, which list the movie per file, and a
+        RefreshMovie with no IDs, which refreshes the whole library.
+
         Adding a scene makes Whisparr run RefreshMovie (including a disk
         scan) in the background. Moving or importing during that scan can
         double-register the file, so let it finish first.
@@ -937,9 +1106,13 @@ class WhisparrInterface:
                     continue
                 body = c.get("body") or {}
                 ids = list(body.get("movieIds") or [])
-                if body.get("movieId") is not None:
-                    ids.append(body["movieId"])
-                if movie_id in ids:
+                ids.append(body.get("movieId"))
+                ids += [f.get("movieId") for f in body.get("files") or []
+                        if isinstance(f, dict)]
+                refreshes_all = (
+                    c.get("name") == "RefreshMovie" and not body.get("movieIds")
+                )
+                if movie_id in ids or refreshes_all:
                     busy.append(f"{c.get('name')}#{c.get('id')}")
             if not busy:
                 return
@@ -1096,12 +1269,24 @@ class WhisparrInterface:
         status, qps = self.http_json(
             method="GET", url=f"{self.url}/api/v3/qualityprofile", api_key=self.key
         )
-        any_id = next(
-            (item["id"] for item in qps if item["name"] == self.qualprofile), None
+        if not isinstance(qps, list):
+            raise WhisparrError(f"Unexpected quality profile response: {qps}")
+        for item in qps:
+            if item["name"] == self.qualprofile:
+                return int(item["id"])
+        if self.qualprofile != PluginConfig.model_fields["QUALITY_PROFILE"].default:
+            raise WhisparrError(
+                f"QUALITY_PROFILE is '{self.qualprofile}', which is not a "
+                f"quality profile in Whisparr (available: "
+                f"{[item['name'] for item in qps]})"
+            )
+        if not qps:
+            return 1
+        logger.warning(
+            "Whisparr has no '%s' quality profile; using '%s'",
+            self.qualprofile, qps[0]["name"],
         )
-        if any_id is None and qps:
-            any_id = qps[0]["id"]
-        return int(any_id or 1)
+        return int(qps[0]["id"])
 
     def get_default_root_folder(self) -> str:
         """Root folder for a new scene.
@@ -1323,13 +1508,23 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
         logger.error("Stash DB is empty! exiting")
         return
 
-    log_dir = Path(config.LOG_FILE_LOCATION) if config.LOG_FILE_LOCATION else Path(".")
+    log_dir = Path(config.LOG_FILE_LOCATION)
     bulk_results: Path = log_dir / "bulk_results.csv"
     no_stashdb_results: Path = log_dir / "no_stashdb.csv"  # I5
-    log_dir.mkdir(parents=True, exist_ok=True)
-    if fresh:
-        _archive_results(bulk_results)
-        _archive_results(no_stashdb_results)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        if fresh:
+            _archive_results(bulk_results)
+            _archive_results(no_stashdb_results)
+        with open(bulk_results, "a"):
+            pass
+    except OSError as e:
+        logger.error(
+            "Cannot write bulk results to %s: %s. Set LOG_FILE_LOCATION to a "
+            "writable folder.", bulk_results, e,
+        )
+        return
+    logger.info("Bulk results file: %s", bulk_results)
 
     # I2: skip scenes already recorded as Success
     already_done = _load_already_processed(bulk_results)
