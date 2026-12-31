@@ -65,6 +65,8 @@ def ensure_dependencies(plugin_dir: Path = PLUGIN_DIR) -> None:
              "--disable-pip-version-check", "--target", str(staging), *missing],
             check=True, capture_output=True, text=True, timeout=300,
         )
+        # mkdtemp makes it owner-only; Stash may run as another user later.
+        staging.chmod(0o755)
         # Swap in only a finished install; hooks can run at the same time.
         shutil.rmtree(target, ignore_errors=True)
         try:
@@ -80,8 +82,10 @@ def ensure_dependencies(plugin_dir: Path = PLUGIN_DIR) -> None:
             _log("e", line)
         command = [sys.executable, "-m", "pip", "install",
                    "--break-system-packages", *missing]
-        _log("e", f"Could not install {', '.join(missing)}. Run this where "
-                  f"Stash runs: {shlex.join(command)}")
+        _log("e", f"Could not install {', '.join(missing)} into {target.parent}. "
+                  "Check that the user Stash runs as can write there, or install "
+                  "as root (Docker: docker exec -u 0 <container> ...): "
+                  f"{shlex.join(command)}")
         sys.exit(1)
     finally:
         if staging:

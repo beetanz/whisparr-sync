@@ -24,8 +24,9 @@ Automated management of scene files, including:
 ---
 ## Requirements
 
-- Python 3.10+
-- The packages in [`requirements.txt`](plugins/whisparr-sync/requirements.txt): `pydantic`, `requests` and `stashapp-tools` (plus `tomli` before Python 3.11)
+- Whisparr v3. Whisparr v2 has a different API and does not work.
+- Python 3.11+
+- The packages in [`requirements.txt`](plugins/whisparr-sync/requirements.txt): `pydantic`, `requests` and `stashapp-tools`
 
 On startup the plugin installs any that are missing into a `.deps` folder inside the plugin folder, so it keeps working when you change or recreate the Stash Docker image. This needs `pip` and access to PyPI the first time. Delete `.deps` to reinstall.
 
@@ -49,7 +50,43 @@ Manual Installation:
 1. Copy the `plugins/whisparr-sync` folder into your Stash plugins directory.
 2. Restart or reload Stash to pick up the new plugin.
 
-To install the Python packages yourself instead, run `pip install -r requirements.txt` in that folder.
+To install the Python packages yourself instead, run `pip install -r requirements.txt` in that folder, with the same Python that Stash uses.
+
+---
+## Docker
+
+When Stash and Whisparr run in containers:
+
+- **URL:** inside the Stash container, `localhost` is Stash itself. Put both containers on the same Docker network and set `WHISPARR_URL` to `http://<whisparr container name>:6969`.
+- **Packages:** they are needed inside the Stash container. The plugin installs them into its own folder, so keep the plugins folder on a volume.
+- **Paths:** to import a file, Stash and Whisparr must both see it. If their paths differ, set `PATH_MAPPING`.
+- **Moving files:** `MOVE_FILES` needs Whisparr's folder mounted read-write in the Stash container, on the same filesystem as Stash's library. Mounting one parent folder that holds both is the simplest way.
+
+For example, with the host folder `/srv/media` holding `stash/` and `whisparr/`, mounted as `/data` in Stash and `/media` in Whisparr:
+
+```yaml
+services:
+  stash:
+    image: stashapp/stash
+    volumes:
+      - ./stash-config:/root/.stash
+      - /srv/media:/data
+  whisparr:
+    image: ghcr.io/hotio/whisparr:v3
+    volumes:
+      - ./whisparr-config:/config
+      - /srv/media:/media
+```
+
+```toml
+WHISPARR_URL = "http://whisparr:6969"
+MOVE_FILES = true
+
+[PATH_MAPPING]
+"/media" = "/data"
+```
+
+In the Stash plugin settings, enter the mapping as `/media=/data`.
 
 ---
 
@@ -61,9 +98,9 @@ To install the Python packages yourself instead, run `pip install -r requirement
 | `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, new movies are monitored; otherwise unmonitored. | `True` |
-| `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
+| `MOVE_FILES` | When `true`, a Stash file outside Whisparr's scene folder is moved into it before import. Moves never overwrite an existing file. Nothing is moved unless Whisparr's root folder exists as Stash sees it, and a moved file is put back if Whisparr doesn't offer it for import. When `false`, such scenes are reported as `NeedsMove`. Moves within one filesystem only. | `False` |
 | `WHISPARR_RENAME` | When `true`, after import the scene's files are renamed to match Whisparr's naming settings. Requires **Rename Scenes** to be enabled in Whisparr (Settings → Media Management); without it Whisparr reports nothing to rename. Only files Whisparr's rename preview flags are touched, and this also runs when there was nothing new to import, so a failed rename is retried on the next sync. | `True` |
-| `QUALITY_PROFILE` | Default Whisparr quality profile used for new movies. | `"Any"` |
+| `QUALITY_PROFILE` | Quality profile used for new movies. A name Whisparr doesn't have is an error; if there is no `Any` profile, the first one is used. | `"Any"` |
 | `ROOT_FOLDER` | Default root folder path in Whisparr for new movies. Must be an existing Whisparr root folder. If not set, the plugin uses the **first available root folder**. | `None` |
 | `ROOT_FOLDER_MAP` | Stash tag → Whisparr root folder. A scene with a mapped tag goes to that folder; takes priority over `ROOT_FOLDER`. See [Mappings](#mappings). | `{}` |
 | `IGNORE_TAGS` | List of tags that cause a scene to be skipped entirely. In the Stash UI, a comma-separated list or a JSON array. | `[]` |
@@ -82,7 +119,7 @@ To install the Python packages yourself instead, run `pip install -r requirement
 | `LOG_LEVEL` | Stash / console logging level. | `"INFO"` |
 | `LOG_FILE_ENABLE` | Enable file logging. | `False` |
 | `LOG_FILE_LEVEL` | Logging level for file output. | `"DEBUG"` |
-| `LOG_FILE_LOCATION` | Directory for log files and bulk-sync CSVs; empty = `./logs`. | `""` |
+| `LOG_FILE_LOCATION` | Directory for log files and bulk-sync CSVs. A relative path is inside the folder of Stash's `config.yml`; empty = `whisparr-sync-logs` there. | `""` |
 | `LOG_FILE_TYPE` | File logging type: `SINGLE-FILE`, `ROTATING_SIZE`, or `ROTATING_TIME`. | `"SINGLE-FILE"` |
 | `LOG_FILE_MAX_BYTES` | Max size in bytes for `ROTATING_SIZE`. | `5_000_000` |
 | `LOG_FILE_BACKUP_COUNT` | Number of backup logs to keep. | `3` |
@@ -114,7 +151,7 @@ VR=/data/whisparr/vr; Amateur=/data/whisparr/amateur
 ```
 
 - `ROOT_FOLDER_MAP`: tag names are matched exactly (case-sensitive). If a scene has several mapped tags, the first one in the scene's tag order wins. The folder must already exist as a root folder in Whisparr.
-- `PATH_MAPPING`: the key is the prefix as Whisparr reports it, the value is the same location as Stash sees it. Use forward slashes. The longest matching prefix wins. Files are matched by full path after mapping, never by file name alone, so a missing or wrong mapping makes the import fail instead of picking the wrong file.
+- `PATH_MAPPING`: the key is the prefix as Whisparr reports it, the value is the same location as Stash sees it. Windows paths may use either slash. The longest matching prefix wins. Files are matched by full path after mapping, never by file name alone, so a missing or wrong mapping makes the import fail instead of picking the wrong file.
 
 Settings from the Stash UI override `config.toml`.
 
@@ -140,7 +177,7 @@ Settings from the Stash UI override `config.toml`.
 
 **Resuming:** running **Sync All Scenes** again skips scenes recorded as `Success` and retries everything else. It does not notice scenes that changed after they succeeded. The scene-update hook covers those.
 
-**Fresh run:** **Sync All Scenes (fresh run)** renames the previous `bulk_results.csv` and `no_stashdb.csv` to `bulk_results.<timestamp>.csv` / `no_stashdb.<timestamp>.csv` and processes every scene. Use it after changing settings such as `PATH_MAPPING` or `MOVE_FILES`. From the command line: `--bulk --fresh`.
+**Fresh run:** **Sync All Scenes (fresh run)** renames the previous `bulk_results.csv` and `no_stashdb.csv` to `bulk_results.<timestamp>.csv` / `no_stashdb.<timestamp>.csv` and processes every scene. Use it after changing settings such as `PATH_MAPPING` or `MOVE_FILES`.
 
 Combine either with `DRY_RUN` to preview first. Dry-run rows are recorded as `DryRun`, so the real run still processes those scenes.
 
@@ -222,7 +259,7 @@ flowchart TD
 ---
 ## Development
 
-Unit tests (no Whisparr needed):
+Unit tests (no Whisparr needed; the startup test downloads packages from PyPI):
 
 ```bash
 pip install -r plugins/whisparr-sync/requirements.txt pytest
@@ -233,6 +270,7 @@ Live tests run the plugin against a real Whisparr v3 container (CI does this in 
 
 ```bash
 mkdir -p /tmp/wit/config /tmp/wit/data
+touch /tmp/wit/data/.whisparr-it-throwaway  # the tests refuse to run without it
 cp tests/integration/whisparr-config.xml /tmp/wit/config/config.xml
 docker run -d --name whisparr-it -p 6969:6969 -e PUID=$(id -u) -e PGID=$(id -g) \
     -v /tmp/wit/config:/config -v /tmp/wit/data:/data ghcr.io/hotio/whisparr:v3

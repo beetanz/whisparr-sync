@@ -19,7 +19,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  live:
+    uses: ./.github/workflows/integration.yml
+
   build:
+    needs: [test, live]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

@@ -71,8 +71,9 @@ def dev(c, fix: bool = False):
 @task
 def export_reqs(c):
     """
-    Export requirements.txt and requirements-dev.txt from Poetry lock file.
-    Compatible with Poetry 2.x.
+    Export requirements-dev.txt from Poetry lock file.
+    Compatible with Poetry 2.x. The plugin's requirements.txt is maintained by
+    hand: deps.py reads it, so it lists only direct dependencies.
     """
     # Ensure export plugin is available
     print("🔹 Checking if Poetry export plugin is installed...")
@@ -81,18 +82,10 @@ def export_reqs(c):
         print("❌ Poetry export command not found. Installing plugin...")
         c.run("poetry self add poetry-plugin-export")
 
-    # Create requirements directory
-    requirements_dir = Path("plugins/whisparr-sync")
-    requirements_dir.mkdir(parents=True, exist_ok=True)
-
-    main_reqs = requirements_dir / "requirements.txt"
     dev_reqs = "requirements-dev.txt"
-
-    print("🔹 Exporting main requirements.txt")
-    c.run(f'poetry export -f requirements.txt --output "{main_reqs}" --without-hashes')
 
     print("🔹 Exporting dev requirements-dev.txt")
     c.run(f'poetry export -f requirements.txt --output "{dev_reqs}" --without-hashes --with dev')
 
-    print("✅ requirements.txt and requirements-dev.txt updated successfully")
+    print("✅ requirements-dev.txt updated successfully")
 

@@ -15,6 +15,10 @@ from stashapi import log as stash_log
 from stashapi.stashapp import StashInterface
 
 
+# Relative log locations are resolved by resolve_log_location().
+DEFAULT_LOG_DIR = "whisparr-sync-logs"
+
+
 # =========================
 # Plugin Configuration
 # =========================
@@ -29,7 +33,7 @@ class PluginConfig(BaseModel):
     MOVE_FILES: bool = False
     WHISPARR_RENAME: bool = True
     QUALITY_PROFILE: str = "Any"
-    ROOT_FOLDER: Optional[Path] = None
+    ROOT_FOLDER: Optional[str] = None  # a Whisparr path: kept as typed
     # Map Stash tag name → Whisparr root folder path (I4)
     ROOT_FOLDER_MAP: Dict[str, str] = Field(default_factory=dict)
     IGNORE_TAGS: List[str] = Field(default_factory=list)
@@ -46,7 +50,7 @@ class PluginConfig(BaseModel):
     LOG_LEVEL: str = "INFO"
     LOG_FILE_ENABLE: bool = False
     LOG_FILE_LEVEL: str = "DEBUG"
-    LOG_FILE_LOCATION: Path = Path("./logs")
+    LOG_FILE_LOCATION: Path = Path(DEFAULT_LOG_DIR)
     LOG_FILE_TYPE: str = "SINGLE-FILE"
     LOG_FILE_MAX_BYTES: int = 5_000_000
     LOG_FILE_BACKUP_COUNT: int = 3
@@ -74,10 +78,12 @@ class PluginConfig(BaseModel):
         if isinstance(v, str):
             try:
                 parsed = json.loads(v)
-                if isinstance(parsed, list):
-                    return [str(tag) for tag in parsed]
             except json.JSONDecodeError:
-                return [t.strip() for t in v.split(",") if t.strip()]
+                parsed = None
+            if isinstance(parsed, list):
+                return [str(tag) for tag in parsed]
+            # Anything else, including a lone tag that is valid JSON ("2160").
+            return [t.strip() for t in v.split(",") if t.strip()]
         return list(v)
 
     @field_validator("ROOT_FOLDER_MAP", "PATH_MAPPING", mode="before")
@@ -125,18 +131,25 @@ class PluginConfig(BaseModel):
 
     @field_validator("ROOT_FOLDER", mode="before")
     @classmethod
-    def normalize_paths(cls, v):
-        if v in ("", None):
-            return None
-        return Path(v).expanduser().resolve()
+    def normalize_root_folder(cls, v):
+        # Resolving it here would follow the Stash machine's symlinks.
+        return str(v or "").strip() or None
+
+    @field_validator("STASHDB_ENDPOINT_SUBSTR", "QUALITY_PROFILE", mode="before")
+    @classmethod
+    def empty_means_default(cls, v, info):
+        # An empty substring would match every stash-box endpoint.
+        if v is None or not str(v).strip():
+            return cls.model_fields[info.field_name].default
+        return str(v).strip()
 
     @field_validator("LOG_FILE_LOCATION", mode="before")
     @classmethod
     def normalize_log_location(cls, v):
         # Empty means "use the default"; LOG_FILE_LOCATION is not optional.
         if v in ("", None):
-            v = "./logs"
-        return Path(v).expanduser().resolve()
+            v = DEFAULT_LOG_DIR
+        return Path(v).expanduser()
 
     @field_validator("WHISPARR_KEY", mode="before")
     @classmethod
@@ -298,17 +311,24 @@ def setup_logger(config, default_scene_id: int = 0) -> logging.Logger:
     # Determine log file path
     if config.LOG_FILE_ENABLE:
         log_file_path = config.LOG_FILE_LOCATION / "Whisparrsync.log"
-        log_file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
-        file_formatter = ColoredFormatter(
-            "%(asctime)s - %(levelname)s - %(message)s",
-            use_color=config.LOG_FILE_USE_COLOR,
-        )
-        file_handler.setFormatter(file_formatter)
-        file_handler.setLevel(
-            getattr(logging, config.LOG_FILE_LEVEL.upper(), logging.DEBUG)
-        )
-        logger.addHandler(file_handler)
+        try:
+            log_file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
+        except OSError as e:
+            # A log file is optional: sync without it rather than not at all.
+            stash_log.warning(
+                f"File logging is off, cannot write {log_file_path}: {e}"
+            )
+        else:
+            file_formatter = ColoredFormatter(
+                "%(asctime)s - %(levelname)s - %(message)s",
+                use_color=config.LOG_FILE_USE_COLOR,
+            )
+            file_handler.setFormatter(file_formatter)
+            file_handler.setLevel(
+                getattr(logging, config.LOG_FILE_LEVEL.upper(), logging.DEBUG)
+            )
+            logger.addHandler(file_handler)
 
     # Console handler
     if config.LOG_CONSOLE_ENABLE:
@@ -338,6 +358,17 @@ class StashHandler(logging.Handler):
         except Exception:
             self.handleError(record)
 
+def resolve_log_location(location: Path, stash_data: dict) -> Path:
+    """Anchor a relative location next to Stash's config file.
+
+    The working directory is whatever Stash was started from, which in Docker
+    is lost with the container. Without Stash (--dev), use the plugin folder.
+    """
+    stash_dir = (stash_data.get("server_connection") or {}).get("Dir")
+    base = Path(stash_dir) if stash_dir else Path(__file__).resolve().parent
+    return base / location  # an absolute location replaces base
+
+
 def load_config_logging(toml_path: str, STASH_DATA: dict, dev: bool):
     global CONFIG
 
@@ -347,6 +378,9 @@ def load_config_logging(toml_path: str, STASH_DATA: dict, dev: bool):
         kwargs["stash"] = STASH_DATA
 
     CONFIG = load_plugin_config(toml_path=toml_path, **kwargs)
+    CONFIG.LOG_FILE_LOCATION = resolve_log_location(
+        CONFIG.LOG_FILE_LOCATION, STASH_DATA
+    )
 
     python_logger = setup_logger(CONFIG)
 

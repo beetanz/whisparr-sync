@@ -138,7 +138,7 @@ class TestSafeMove:
     def test_failed_rename_removes_placeholder_and_keeps_source(self, env):
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
-        with patch("whisparr_sync.os.rename", side_effect=PermissionError("denied")):
+        with patch("whisparr_sync.os.replace", side_effect=PermissionError("denied")):
             with pytest.raises(PermissionError):
                 safe_move(src, dst)
         assert not dst.exists() and src.read_bytes() == b"A"
@@ -147,7 +147,7 @@ class TestSafeMove:
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
         exdev = OSError(errno.EXDEV, "Invalid cross-device link")
-        with patch("whisparr_sync.os.rename", side_effect=exdev):
+        with patch("whisparr_sync.os.replace", side_effect=exdev):
             with pytest.raises(WhisparrError, match="different filesystems"):
                 safe_move(src, dst)
         assert not dst.exists() and src.exists()
@@ -398,6 +398,114 @@ class TestPlanOutcomes:
 
 
 # ===========================================================================
+# Moves Whisparr can't see: refused up front, or undone (issue #7)
+# ===========================================================================
+class TestStrandedMoves:
+    def _unseen_root(self, env, **kwargs):
+        """PATH_MAPPING maps Whisparr's root to a folder Stash doesn't have."""
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr(previews=[env.preview(env.movie / "a.mp4")])
+        iface = env.iface(fake, [src], **kwargs)
+        iface.config.PATH_MAPPING = {"/whisparr": str(env.root / "elsewhere")}
+        return src, fake, iface
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_root_folder_missing_locally_refuses_to_move(self, env, dry_run):
+        src, fake, iface = self._unseen_root(env, dry_run=dry_run)
+        with pytest.raises(ManualImportError, match="Not moving .*PATH_MAPPING"):
+            iface.process_scene()
+        assert src.read_bytes() == b"A" and not (env.root / "elsewhere").exists()
+        assert fake.mutating_calls() == []
+
+    def test_movie_outside_every_root_folder_is_not_moved(self, env):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr(rootfolders=[{"path": "/other"}])
+        with pytest.raises(ManualImportError, match="Not moving"):
+            env.iface(fake, [src]).process_scene()
+        assert src.exists()
+
+    def test_missing_folders_below_the_root_are_created(self, env):
+        src = env.file(env.stash / "a.mp4")
+        env.movie.rmdir()
+        target = env.movie / "a.mp4"
+        fake = FakeWhisparr(previews=[env.preview(target)])
+        env.iface(fake, [src]).process_scene()
+        assert target.exists() and not src.exists()
+
+    @pytest.mark.parametrize("previews", [
+        [],
+        [{"path": f"{W_MOVIE}/a.mp4", "size": 1,
+          "rejections": [{"reason": "Sample"}]}],
+    ], ids=["not-offered", "rejected"])
+    def test_failed_preview_moves_the_file_back(self, env, previews):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr(previews=previews)
+        with pytest.raises(ManualImportError, match="did not offer|rejected"):
+            env.iface(fake, [src]).process_scene()
+        assert src.read_bytes() == b"A" and not (env.movie / "a.mp4").exists()
+        assert env.movie.is_dir()  # it was there before the move
+
+    def test_move_back_removes_folders_the_move_created(self, env):
+        src = env.file(env.stash / "a.mp4", b"A")
+        env.movie.rmdir()
+        env.movie.parent.rmdir()
+        iface = env.iface(FakeWhisparr(), [src])
+        (env.root / "whisparr").mkdir()  # only the root folder exists
+        with pytest.raises(ManualImportError, match="did not offer"):
+            iface.process_scene()
+        assert src.exists() and not env.movie.exists()
+
+    def test_http_error_during_preview_moves_the_file_back(self, env):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr()
+
+        def http(method, url, api_key, **kwargs):
+            if url.endswith("/api/v3/manualimport"):
+                raise WhisparrError("HTTP 500")
+            return fake(method, url, api_key, **kwargs)
+
+        with pytest.raises(WhisparrError, match="HTTP 500"):
+            env.iface(http, [src]).process_scene()
+        assert src.read_bytes() == b"A"
+
+    def test_another_file_registered_during_the_run_moves_the_file_back(self, env):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr(previews=[env.preview(env.movie / "a.mp4")])
+        iface = env.iface(fake, [src])
+        find_preview = iface._find_preview
+
+        def find_then_register_another(target):
+            preview = find_preview(target)
+            fake.movie_files.append(env.movie_file(env.movie / "other.mp4"))
+            return preview
+
+        iface._find_preview = find_then_register_another
+        with pytest.raises(ImportConflictError, match="registered another file"):
+            iface.process_scene()
+        assert src.read_bytes() == b"A" and not (env.movie / "a.mp4").exists()
+        assert fake.posted("ManualImport") == []
+
+    def test_failed_move_back_keeps_the_original_error(self, env, caplog):
+        src = env.file(env.stash / "a.mp4", b"A")
+        fake = FakeWhisparr()
+        iface = env.iface(fake, [src])
+        iface._get_manual_import_preview = MagicMock(
+            side_effect=lambda: src.write_bytes(b"NEW") and []
+        )
+        with pytest.raises(ManualImportError, match="did not offer"):
+            iface.process_scene()
+        assert src.read_bytes() == b"NEW"  # never overwritten
+        assert (env.movie / "a.mp4").read_bytes() == b"A"
+        assert "Could not move" in caplog.text
+
+    def test_file_that_was_not_moved_by_this_run_stays(self, env):
+        src = env.file(env.movie / "a.mp4")
+        with pytest.raises(ManualImportError):
+            env.iface(FakeWhisparr(), [src]).process_scene()
+        assert src.exists()
+
+
+# ===========================================================================
 # Dry run never mutates
 # ===========================================================================
 class TestDryRunNonMutation:
@@ -542,3 +650,30 @@ class TestLiveFindings:
         fake.movie_files.append(env.movie_file(other))
         with pytest.raises(ManualImportError, match="did not offer"):
             iface.import_file(plan)
+
+
+# ===========================================================================
+# Windows Whisparr paths seen from Linux
+# ===========================================================================
+class TestWindowsPaths:
+    @pytest.mark.parametrize("key", [r"D:\Media", "D:/Media", "D:\\Media\\"])
+    def test_drive_path_maps_with_either_slash(self, key):
+        result = map_to_local_fs(Path(r"D:\Media\Scene\a.mp4"), {key: "/mnt/media"})
+        assert result == Path("/mnt/media/Scene/a.mp4")
+
+    def test_unc_path_maps(self):
+        result = map_to_local_fs(Path(r"\\nas\media\a.mp4"), {r"\\nas\media": "/mnt"})
+        assert result == Path("/mnt/a.mp4")
+
+    @pytest.mark.parametrize("folder", [r"D:\Media\Scene", r"\\nas\media\Scene"])
+    def test_unmapped_windows_folder_never_moves(self, env, folder, monkeypatch):
+        monkeypatch.chdir(env.root)
+        src = env.file(env.stash / "a.mp4", b"A")
+        iface = env.iface(FakeWhisparr(), [src], move=True)
+        iface.whisparr_scene = WhisparrScene(
+            title="Scene", id=MOVIE_ID, path=Path(folder),
+            statistics=WhisparrStatistics(movieFileCount=0, sizeOnDisk=0),
+        )
+        with pytest.raises(ManualImportError, match="Not moving"):
+            iface.plan_import()
+        assert src.read_bytes() == b"A"
