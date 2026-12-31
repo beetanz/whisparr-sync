@@ -115,3 +115,12 @@ class TestStashHandler:
         )
         handler.emit(record)
         handler.handleError.assert_called_once()
+
+
+def test_unwritable_log_location_does_not_stop_logger_setup(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("")  # a file where the folder should be, even for root
+    cfg = _make_config(log_file=True, log_file_location=blocker / "logs")
+    logger = setup_logger(cfg)
+    assert not any(isinstance(h, logging.FileHandler) for h in logger.handlers)
+    assert any(isinstance(h, logging.StreamHandler) for h in logger.handlers)
