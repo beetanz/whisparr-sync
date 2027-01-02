@@ -7,7 +7,7 @@
 
   const { React, ReactDOM, GQL, hooks, libraries, patch } = window.PluginApi;
   const { useCallback, useEffect, useLayoutEffect, useRef, useState } = React;
-  const { Button, Form, Modal, Table } = libraries.Bootstrap;
+  const { Button, Form, Modal, OverlayTrigger, Table, Tooltip } = libraries.Bootstrap;
   const { Link, useHistory } = libraries.ReactRouterDOM;
   const { gql, useApolloClient } = libraries.Apollo;
   const { FontAwesomeIcon } = libraries.ReactFontAwesome;
@@ -371,6 +371,7 @@
     const [color, label] = LOOKS[running ? "running" : status?.state] ?? ["text-muted", "Asking Whisparr"];
     const title = !running && status?.state === "failed" && status.message ? `${label}: ${status.message}` : label;
 
+    const disabled = running || !status;
     const icon = h(FontAwesomeIcon, { icon: faRightLeft, className: `fa-icon ${color}` });
 
     return h(
@@ -378,16 +379,29 @@
       null,
       ReactDOM.createPortal(
         h(
-          Button,
+          OverlayTrigger,
           {
-            className: "minimal whisparr-sync-button",
-            variant: "secondary",
-            title,
-            "aria-label": title,
-            disabled: running || !status,
-            onClick,
+            placement: "bottom",
+            trigger: "hover",
+            overlay: h(Tooltip, { id: "whisparr-sync-tooltip" }, title),
           },
-          running ? h("span", { className: "whisparr-sync-arrows" }, icon, icon) : icon
+          // A disabled button gets no mouse events, so the tooltip belongs to this span.
+          h(
+            "span",
+            null,
+            h(
+              Button,
+              {
+                className: "minimal whisparr-sync-button",
+                variant: "secondary",
+                "aria-label": title,
+                disabled,
+                style: disabled ? { pointerEvents: "none" } : undefined,
+                onClick,
+              },
+              running ? h("span", { className: "whisparr-sync-arrows" }, icon, icon) : icon
+            )
+          )
         ),
         host
       ),
