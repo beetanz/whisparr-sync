@@ -15,6 +15,7 @@ Automated management of scene files, including:
 
 - When a scene is updated, if it has a **StashDB ID**, the plugin adds or updates the corresponding movie in Whisparr. This runs as a background task, so saving a scene doesn't wait for it; see `Settings → Tasks` for its progress. If the file has to be copied, a short notification says so.  
 - The **⇄ button** in a scene's toolbar syncs it without an edit. Green means Whisparr has this file (click to open it there), orange that Whisparr has a different file for the scene, red that the sync failed.  
+- **Two different files for one scene**: clicking the orange button compares them and lets you keep Whisparr's file, use this one instead, or keep both. Nothing is deleted without a second confirmation. When replacing, Whisparr's old file is deleted only once the new one is imported, and put back if that fails.  
 - Scenes containing **ignored tags** are **skipped entirely** — no API calls or file processing are performed.  
 - The scene's file is imported into Whisparr. Whisparr stores **one file per scene**, so for a Stash scene with several files only Stash's **primary file** is used; the others are left untouched.  
 - If the file is outside the Whisparr scene folder it is moved there first (`MOVE_FILES`). A move never overwrites an existing file.  

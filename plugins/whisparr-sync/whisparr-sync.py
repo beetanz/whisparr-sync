@@ -504,6 +504,11 @@ class RefreshMovieCommand(Command):
     movieIds: List[int]
 
 
+class RescanMovieCommand(Command):
+    name: str = "RescanMovie"
+    movieId: int
+
+
 class WhisparrStatistics(RetrievedModel):
     movieFileCount: int
     sizeOnDisk: int
@@ -696,12 +701,15 @@ class WhisparrInterface:
             self._sync_scene()
             return
 
-        with scene_lock(
+        with self._lock():
+            self._sync_scene()
+
+    def _lock(self) -> contextlib.AbstractContextManager:
+        return scene_lock(
             f"{self.url}|{str(self.stash_scene.stashdb_id).lower()}",
             timeout=float(self.config.COMMAND_TIMEOUT),
             interval=float(self.config.COMMAND_POLL_INTERVAL),
-        ):
-            self._sync_scene()
+        )
 
     def _sync_scene(self) -> None:
         self.whisparr_scene = self.find_existing_scene()
@@ -744,6 +752,157 @@ class WhisparrInterface:
         finally:
             # Also after a failure: the video may already have been moved.
             self._follow_video(plan)
+
+    # ----------------------------------------------------------------
+    # Conflicts (only on the user's explicit choice)
+    # ----------------------------------------------------------------
+    def conflicting_file(self) -> Optional[MovieFile]:
+        """The one file Whisparr holds instead of this scene's, if that is so."""
+        files = self._distinct_movie_files()
+        if len(files) != 1 or not files[0].path or self._match_existing(files[0]):
+            return None
+        return files[0]
+
+    def resolve_conflict(
+        self, stash: StashInterface, scene_id: int, choice: str, expected: dict
+    ) -> None:
+        """Carry out what the user chose for two different files of one scene.
+
+        `expected` is what the user saw when choosing. If either file changed
+        since then, nothing is done.
+        """
+        if choice not in ("keep_whisparr", "keep_both", "replace"):
+            raise WhisparrError(f"Unknown choice: {choice}")
+        if self.dry_run:
+            raise WhisparrError("DRY_RUN is on, nothing was changed")
+        with self._lock():
+            self.whisparr_scene = self.find_existing_scene()
+            if not self.whisparr_scene:
+                raise SceneNotFoundError("Whisparr no longer has this scene")
+            self._wait_for_movie_idle()
+            theirs = self.conflicting_file()
+            ours = self._primary_file()
+            if theirs is None or expected != conflict_key(ours, theirs):
+                raise WhisparrError(
+                    "The files changed in the meantime, nothing was done. "
+                    "Reload the page and choose again."
+                )
+            source = Path(self._require_primary_on_disk())
+            existing = Path(self._to_local(theirs.path))
+            if not existing.is_file():
+                raise ManualImportError(f"Whisparr's file not found on disk: {existing}")
+            if os.path.samefile(source, existing):
+                raise WhisparrError(f"{source} and {existing} are the same file")
+
+            this_scene = stash_scene_by_id(stash, scene_id)
+            other_scene = stash_scene_by_path(stash, existing)
+            if choice == "replace":
+                self._replace_file(stash, source, existing, this_scene, other_scene)
+                return
+            if other_scene is None:
+                raise WhisparrError(f"Stash doesn't know {existing} yet. Scan it first.")
+            merge_scenes(stash, source=this_scene, destination=other_scene)
+            if choice == "keep_whisparr":
+                file_id = stash_file(this_scene, source)["id"]
+                stash.call_GQL("mutation($ids: [ID!]!) { deleteFiles(ids: $ids) }", {"ids": [file_id]})
+                logger.info("Deleted %s, Whisparr's file is kept: %s", source, existing)
+
+    def _replace_file(
+        self,
+        stash: StashInterface,
+        source: Path,
+        existing: Path,
+        this_scene: dict,
+        other_scene: Optional[dict],
+    ) -> None:
+        """Give Whisparr `source` instead of `existing`.
+
+        The old file is only set aside under another name until Whisparr holds
+        the new one, and put back if that fails.
+        """
+        movie_dir = self._to_local(self.whisparr_scene.path)
+        if not is_within(source.as_posix(), movie_dir):
+            if not self.move:
+                raise MoveRequiredError("MOVE_FILES is off, so the file can't be moved")
+            target = Path(movie_dir, source.name)
+            if target.exists() and target != existing:
+                raise FileCollisionError(f"{target} already exists")
+            self._check_move_destination(source)
+        size = source.stat().st_size
+
+        # Whisparr may ask Stash to clean this folder. Stash works in order, so
+        # this scan lets it follow the new file before that.
+        rescan_folder(stash, movie_dir, companions=False)
+        # shortcut: if Stash is killed from here on, the old file keeps this
+        # name until someone renames it, upgrade if that ever happens.
+        aside = existing.with_name(existing.name + ".replaced")
+        safe_move(existing, aside)
+        try:
+            self._rescan_movie()
+            if self._lists(existing):
+                raise WhisparrError(f"Whisparr did not let go of {existing}")
+            self._sync_scene()
+        except Exception as e:
+            if not self._holds_file_of_size(size, aside):
+                self._put_back(source, Path(movie_dir, source.name), existing, aside)
+                raise
+            logger.warning("Whisparr has the new file, but: %s", e)
+        if not self._holds_file_of_size(size, aside):
+            raise WhisparrError(f"Could not confirm the new file. The old one is kept as {aside}")
+
+        try:
+            if other_scene is not None:
+                merge_scenes(stash, source=other_scene, destination=this_scene)
+                file_id = stash_file(other_scene, existing)["id"]
+                # Only the entry: the new file may have been given this path.
+                stash.call_GQL("mutation($ids: [ID!]!) { destroyFiles(ids: $ids) }", {"ids": [file_id]})
+        except Exception as e:
+            raise WhisparrError(
+                f"Whisparr has the new file, but merging the scenes in Stash "
+                f"failed: {e}. The old file is kept as {aside}"
+            ) from e
+        aside.unlink()
+        logger.info("Replaced Whisparr's file, deleted the old one: %s", existing)
+
+    def _rescan_movie(self) -> None:
+        command = self._post_command(RescanMovieCommand(movieId=self.whisparr_scene.id))
+        self._wait_for_command(command, "RescanMovie")
+
+    def _lists(self, path: Path) -> bool:
+        return any(
+            self._to_local(f.path or "") == normalize_path(path)
+            for f in self._distinct_movie_files()
+        )
+
+    def _holds_file_of_size(self, size: int, aside: Path) -> bool:
+        """Whether Whisparr's file is now the new one, and really on disk."""
+        try:
+            self._wait_for_movie_idle()
+            files = self._distinct_movie_files()
+        except WhisparrError as e:
+            raise WhisparrError(
+                f"Lost contact with Whisparr ({e}). The old file is kept as {aside}"
+            ) from e
+        if len(files) != 1:
+            return False
+        path = self._to_local(files[0].path or "")
+        return os.path.isfile(path) and os.path.getsize(path) == size
+
+    def _put_back(self, source: Path, target: Path, existing: Path, aside: Path) -> None:
+        """Undo a failed replacement. Logs, so the caller's error is reported."""
+        if not source.exists() and target.exists():
+            self._undo_move(source, target, [])
+        try:
+            safe_move(aside, existing)
+            self._rescan_movie()
+            if not self._lists(existing):
+                self.import_file(ImportPlan("import", self._primary_file(), existing))
+            if self.monitored:
+                self.monitor_scene()
+            logger.info("Put the old file back: %s", existing)
+        except (OSError, WhisparrError) as e:
+            kept = aside if aside.exists() else existing
+            logger.error("Could not fully restore Whisparr's file, it is at %s: %s", kept, e)
 
     def _follow_video(self, plan: ImportPlan) -> None:
         """If the video left the path Stash knows, bring its subtitles and
@@ -1673,14 +1832,146 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
                 time.sleep(config.BULK_DELAY_SECONDS)
 
 
+# =========================
+# Conflicts
+# =========================
+STASH_SCENE_FIELDS = """
+    id title code details director date rating100 organized urls custom_fields
+    studio { id } tags { id } performers { id } galleries { id }
+    groups { group { id } scene_index } stash_ids { endpoint stash_id }
+    files { id path size width height duration video_codec bit_rate }
+"""
+
+
+def stash_scene_by_id(stash: StashInterface, scene_id: int) -> dict:
+    query = "query($id: ID!) { findScene(id: $id) { %s } }" % STASH_SCENE_FIELDS
+    scene = stash.call_GQL(query, {"id": scene_id})["findScene"]
+    if not scene:
+        raise WhisparrError(f"Scene {scene_id} not found in Stash")
+    return scene
+
+
+def stash_scene_by_path(stash: StashInterface, path: Path) -> Optional[dict]:
+    query = """query($path: String!) {
+        findScenes(scene_filter: {path: {value: $path, modifier: EQUALS}}) { scenes { %s } }
+    }""" % STASH_SCENE_FIELDS
+    scenes = stash.call_GQL(query, {"path": str(path)})["findScenes"]["scenes"]
+    # Stash compares with wildcards ("_"), so check the path itself too.
+    return next((s for s in scenes if stash_file(s, path)), None)
+
+
+def stash_file(scene: dict, path: Path) -> Optional[dict]:
+    wanted = normalize_path(path)
+    return next((f for f in scene["files"] if normalize_path(f["path"]) == wanted), None)
+
+
+def merge_scenes(stash: StashInterface, source: dict, destination: dict) -> None:
+    """Make one Stash scene of two. Files, markers and history come along, lists
+    are combined, and `destination` wins where both have a value."""
+    values: Dict[str, Any] = {"id": destination["id"]}
+
+    def ids(scene: dict, field: str) -> list:
+        return [item["id"] for item in scene[field]]
+
+    for key, mine, theirs in (
+        ("tag_ids", ids(destination, "tags"), ids(source, "tags")),
+        ("performer_ids", ids(destination, "performers"), ids(source, "performers")),
+        ("gallery_ids", ids(destination, "galleries"), ids(source, "galleries")),
+        ("urls", destination["urls"], source["urls"]),
+    ):
+        added = [x for x in theirs if x not in mine]
+        if added:
+            values[key] = mine + added
+    for field in ("title", "code", "details", "director", "date", "rating100", "organized"):
+        if not destination[field] and source[field]:
+            values[field] = source[field]
+    if not destination["studio"] and source["studio"]:
+        values["studio_id"] = source["studio"]["id"]
+    groups = {g["group"]["id"]: g["scene_index"] for g in source["groups"] + destination["groups"]}
+    if len(groups) > len(destination["groups"]):
+        values["groups"] = [{"group_id": g, "scene_index": i} for g, i in groups.items()]
+    endpoints = {s["endpoint"] for s in destination["stash_ids"]}
+    added = [s for s in source["stash_ids"] if s["endpoint"] not in endpoints]
+    if added:
+        values["stash_ids"] = destination["stash_ids"] + added
+    known = destination["custom_fields"]
+    custom = {k: v for k, v in source["custom_fields"].items() if k not in known}
+    if custom:
+        values["custom_fields"] = {"partial": custom}
+
+    stash.call_GQL(
+        "mutation($input: SceneMergeInput!) { sceneMerge(input: $input) { id } }",
+        {"input": {
+            "source": [source["id"]], "destination": destination["id"],
+            "values": values, "play_history": True, "o_history": True,
+        }},
+    )
+    logger.info("Merged Stash scene %s into %s", source["id"], destination["id"])
+
+
+def conflict_key(ours: StashFile, theirs: MovieFile) -> dict:
+    """Identifies the two files a user decided about."""
+    return {
+        "stash": [str(ours.path), ours.size],
+        "whisparr": [str(theirs.path), theirs.size],
+    }
+
+
+def conflict_details(
+    whisparr: WhisparrInterface, stash: StashInterface, scene_id: int
+) -> dict:
+    """Both files of a conflict, for the menu on the scene's page."""
+    theirs = whisparr.conflicting_file()
+    if theirs is None:
+        return {}
+    ours = whisparr._primary_file()
+    path = Path(whisparr._to_local(theirs.path))
+
+    def describe(scene: Optional[dict], file_path: Path, size: Optional[int]) -> dict:
+        known = (scene and stash_file(scene, file_path)) or {}
+        return {**known, "path": str(file_path), "size": size, "scene": scene and scene["id"]}
+
+    return {
+        "files": {
+            "stash": describe(stash_scene_by_id(stash, scene_id), Path(ours.path), ours.size),
+            "whisparr": describe(stash_scene_by_path(stash, path), path, theirs.size),
+        },
+        "expected": conflict_key(ours, theirs),
+        "canMove": whisparr.move,
+    }
+
+
+def resolve_conflict(config: "PluginConfig", scene_id: int, resolve: dict) -> dict:
+    """Entry point for the menu's choice: {"ok": bool, "message": str}."""
+    switch_scene_log(logger, f"{scene_id}")
+    logger.info("SCENEID %d CONFLICT: %s", scene_id, resolve.get("choice"))
+    stash = StashHelpers.open_conn()
+    whisparr = None
+    try:
+        scene = StashSceneModel(
+            **stash.find_scene(scene_id),
+            stashdb_endpoint_substr=config.STASHDB_ENDPOINT_SUBSTR,
+        )
+        whisparr = WhisparrInterface(config=config, stash_scene=scene)
+        whisparr.resolve_conflict(stash, scene_id, resolve["choice"], resolve["expected"])
+        return {"ok": True}
+    except Exception as e:
+        logger.exception("Could not resolve the conflict: %s", e)
+        return {"ok": False, "message": str(e)}
+    finally:
+        if whisparr and whisparr.moved_to:
+            rescan_folder(stash, whisparr.moved_to, whisparr.has_companions)
+
+
 def scene_status(config: "PluginConfig", scene_id: int) -> dict:
     """What a sync would find, for the button on the scene's page. Changes nothing.
 
     state: "none" (not syncable), "ready", "imported", "conflict" or "failed".
     """
     try:
+        stash = StashHelpers.open_conn()
         scene = StashSceneModel(
-            **StashHelpers.open_conn().find_scene(scene_id),
+            **stash.find_scene(scene_id),
             stashdb_endpoint_substr=config.STASHDB_ENDPOINT_SUBSTR,
         )
         if scene.stashdb_id is None or has_ignored_tag(scene, config.IGNORE_TAGS):
@@ -1698,13 +1989,8 @@ def scene_status(config: "PluginConfig", scene_id: int) -> dict:
             if whisparr.plan_import().action == "already_imported":
                 status["state"] = "imported"
         except ImportConflictError as e:
-            files = whisparr._distinct_movie_files()
-            status.update(
-                state="conflict",
-                message=str(e),
-                stashFile=str(scene.files[0].path),
-                whisparrFile=str(files[0].path) if files else None,
-            )
+            status.update(state="conflict", message=str(e))
+            status.update(conflict_details(whisparr, stash, scene_id))
         except MoveRequiredError as e:
             status["message"] = str(e)
         return status
@@ -1764,6 +2050,13 @@ def main(
         if args.get("mode") == "status":
             logging.disable(logging.CRITICAL)  # runs whenever a scene is opened
             print(json.dumps({"output": scene_status(config, int(args["scene_id"]))}))
+            return
+        if args.get("resolve"):
+            resolve = args["resolve"]
+            if resolve.get("choice") == "replace":  # a background task: may copy
+                report_progress = stash_log.progress
+            result = resolve_conflict(config, int(args["scene_id"]), resolve)
+            print(json.dumps({"output": result}))
             return
         hook_scene_id = hook_context.get("id")
         if not scene_id and hook_scene_id and queue_scene_sync(hook_scene_id):

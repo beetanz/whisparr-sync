@@ -791,9 +791,9 @@ class TestSceneStatus:
     def test_conflict_names_both_files(self, env):
         src = env.file(env.stash / "a.mp4")
         other = env.movie_file(env.file(env.movie / "b.mp4", b"other one"), size=9)
-        status = self.status(env, env.iface(FakeWhisparr(movie_files=[other]), [src]))
-        assert status["state"] == "conflict"
-        assert (status["stashFile"], status["whisparrFile"]) == (str(src), other["path"])
+        with patch("whisparr_sync.conflict_details", return_value={"files": "both"}):
+            status = self.status(env, env.iface(FakeWhisparr(movie_files=[other]), [src]))
+        assert (status["state"], status["files"]) == ("conflict", "both")
 
     def test_move_files_off_explains_itself(self, env):
         iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")], move=False)

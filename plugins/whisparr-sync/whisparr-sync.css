@@ -1,0 +1,40 @@
+/* The button's two arrows slide past each other while a sync runs. */
+.whisparr-sync-arrows {
+  display: inline-grid;
+  vertical-align: -0.125em;
+}
+
+.whisparr-sync-arrows svg {
+  animation: whisparr-sync-slide 0.7s ease-in-out infinite alternate;
+  clip-path: inset(0 0 50% 0);
+  grid-area: 1 / 1;
+}
+
+.whisparr-sync-arrows svg + svg {
+  animation-direction: alternate-reverse;
+  clip-path: inset(50% 0 0 0);
+}
+
+@keyframes whisparr-sync-slide {
+  from {
+    transform: translateX(-25%);
+  }
+  to {
+    transform: translateX(25%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .whisparr-sync-arrows svg {
+    animation: none;
+  }
+}
+
+.whisparr-sync-compare td {
+  width: 42%;
+}
+
+/* Stash draws a line under every heading cell, here only the top row needs one. */
+.whisparr-sync-compare tbody th {
+  border: 0;
+}

@@ -8,6 +8,8 @@ interface: raw
 ui:
   javascript:
     - whisparr-sync.js
+  css:
+    - whisparr-sync.css
 
 hooks:
   - name: Add on scene update
