@@ -20,6 +20,7 @@ def run_main():
 
     yield _run
     StashHelpers.STASH_DATA = {}
+    whisparr_sync.report_progress = None
 
 
 def test_bulk_mode_hook_does_not_fall_through_to_single_scene(run_main):
@@ -43,6 +44,7 @@ def test_hook_only_queues_the_scene(run_main):
 def test_background_task_processes_the_queued_scene(run_main):
     _, single = run_main({"args": {"scene_id": 42}}, queued=True)
     assert single.call_args.kwargs["scene_id"] == 42
+    assert whisparr_sync.report_progress is not None
 
 
 @pytest.mark.parametrize("error, queued", [(None, True), (RuntimeError("no"), False)])

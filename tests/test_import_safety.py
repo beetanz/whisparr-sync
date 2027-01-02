@@ -165,6 +165,12 @@ class TestSafeMove:
         assert dst.stat().st_mtime == 1_000_000_000
         assert [p.name for p in env.movie.iterdir()] == ["a.mp4"]
 
+    def test_cross_filesystem_copy_reports_progress(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"A" * (9 * 1024 * 1024))
+        with patch("whisparr_sync.report_progress") as report:
+            safe_move(src, env.movie / "a.mp4")
+        assert [round(c.args[0], 2) for c in report.call_args_list] == [0.44, 0.89, 1.0]
+
     def test_cross_filesystem_never_overwrites(self, env, separate_mounts):
         src = env.file(env.stash / "a.mp4", b"NEW")
         dst = env.file(env.movie / "a.mp4", b"OLD")
@@ -176,12 +182,12 @@ class TestSafeMove:
         src = env.file(env.stash / "a.mp4", b"NEW")
         dst = env.movie / "a.mp4"
 
-        def copy(fsrc, fdst, length):
+        def copy(fsrc, fdst, size):
             assert not dst.exists()  # nothing to see until the copy is complete
             fdst.write(fsrc.read())
             dst.write_bytes(b"OTHER")
 
-        with patch("whisparr_sync.shutil.copyfileobj", side_effect=copy):
+        with patch("whisparr_sync._copy_contents", side_effect=copy):
             with pytest.raises(FileCollisionError):
                 safe_move(src, dst)
         assert dst.read_bytes() == b"OTHER" and src.read_bytes() == b"NEW"
@@ -193,12 +199,12 @@ class TestSafeMove:
     ):
         src = env.file(env.stash / "a.mp4", b"A" * 100)
 
-        def copy(fsrc, fdst, length):
+        def copy(fsrc, fdst, size):
             fdst.write(fsrc.read(10))
             if error:
                 raise error
 
-        with patch("whisparr_sync.shutil.copyfileobj", side_effect=copy):
+        with patch("whisparr_sync._copy_contents", side_effect=copy):
             with pytest.raises((OSError, WhisparrError)):
                 safe_move(src, env.movie / "a.mp4")
         assert src.read_bytes() == b"A" * 100

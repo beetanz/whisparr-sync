@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, Type,
+from typing import (Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Type,
                     Union)
 
 from deps import ensure_dependencies
@@ -42,6 +42,9 @@ from stashapi.stashapp import StashInterface
 from urllib3.util.retry import Retry
 
 logger: logging.Logger = logging.getLogger("whisparr_sync")
+# Set while one scene is synced in a background task: its progress bar then shows
+# the copy, which also makes whisparr-sync.js tell the user about it.
+report_progress: Optional[Callable[[float], None]] = None
 # =========================
 # Custom Exceptions
 # =========================
@@ -217,6 +220,16 @@ def _rename_exclusive(source: Path, target: Path) -> bool:
     return True
 
 
+def _copy_contents(src: BinaryIO, dst: BinaryIO, size: int) -> None:
+    copied, percent = 0, -1
+    while chunk := src.read(4 * 1024 * 1024):
+        dst.write(chunk)
+        copied += len(chunk)
+        if report_progress and size and copied * 100 // size > percent:
+            percent = copied * 100 // size
+            report_progress(copied / size)
+
+
 def _copy_and_delete(source: Path, target: Path) -> None:
     """Move for when a rename is impossible. `source` is deleted last.
 
@@ -228,7 +241,7 @@ def _copy_and_delete(source: Path, target: Path) -> None:
     partial = Path(name)
     try:
         with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
-            shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+            _copy_contents(src, dst, before.st_size)
             dst.flush()
             os.fsync(dst.fileno())
         after = source.stat()
@@ -362,7 +375,7 @@ def move_companions(old_video: Path, new_video: Path) -> None:
         logger.warning("Could not look for files next to %s: %s", old_video, e)
 
 
-def rescan_folder(stash: StashInterface, folder: str) -> None:
+def rescan_folder(stash: StashInterface, folder: str, companions: bool) -> None:
     """Ask Stash to scan the folder a scene's file was moved or renamed in, so
     it follows the file. Problems are logged: the files are already in place.
     """
@@ -377,9 +390,10 @@ def rescan_folder(stash: StashInterface, folder: str) -> None:
                 folder,
             )
             return
-        # Queued twice: the first scan moves the scene to its new path, and only
-        # a later one links subtitles that were renamed along with the video.
-        for _ in range(2):
+        # The first scan moves the scene to its new path, and only a later one links
+        # subtitles that were renamed along with the video. Stash reloads its whole
+        # interface after each scan, so don't queue the second one without need.
+        for _ in range(2 if companions else 1):
             stash.metadata_scan(paths=[folder])
         logger.info("Queued Stash scan of %s", folder)
     except Exception as e:
@@ -661,6 +675,7 @@ class WhisparrInterface:
         self.dry_run: bool = config.DRY_RUN
         # Folder Stash needs to scan because the video moved or was renamed
         self.moved_to: Optional[str] = None
+        self.has_companions = False
         self.rename_sent = False
 
     def process_scene(self) -> None:
@@ -754,6 +769,7 @@ class WhisparrInterface:
                 move_companions(previous, current)
         if current != old:
             self.moved_to = current.parent.as_posix()
+            self.has_companions = bool(companion_files(current))
 
     def find_existing_scene(self) -> Optional[WhisparrScene]:
         status, scenes = self.http_json(
@@ -1531,7 +1547,7 @@ def process_single_scene(config, scene_id):
         return "Failed"
     finally:
         if whisparr.moved_to:
-            rescan_folder(stash, whisparr.moved_to)
+            rescan_folder(stash, whisparr.moved_to, whisparr.has_companions)
     # Not "Success": bulk resume skips Success rows, so a dry run must not
     # mark scenes as done.
     return "DryRun" if config.DRY_RUN else "Success"
@@ -1691,7 +1707,7 @@ def main(
     bulk: Optional[bool] = False,
     fresh: Optional[bool] = False,
 ) -> None:
-    global logger
+    global logger, report_progress
     config: Optional["PluginConfig"] = preprocessor(dev)
     if not config:
         stash_log.error("Configuration could not be loaded; exiting.")
@@ -1709,6 +1725,8 @@ def main(
         hook_scene_id = hook_context.get("id")
         if not scene_id and hook_scene_id and queue_scene_sync(hook_scene_id):
             return
+        if not scene_id and not hook_scene_id and args.get("scene_id"):
+            report_progress = stash_log.progress
         scene_id = scene_id or hook_scene_id or args.get("scene_id")
         if not scene_id:
             stash_log.info("No scene ID provided by hook.")
