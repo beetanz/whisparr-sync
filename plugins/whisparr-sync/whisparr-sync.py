@@ -1657,6 +1657,34 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
                 time.sleep(config.BULK_DELAY_SECONDS)
 
 
+def queue_scene_sync(scene_id: int) -> bool:
+    """Sync the scene as a Stash background task instead of inside the hook.
+
+    Stash only answers a scene update once its hooks are done, so moving a
+    large file here would keep the page loading. False if it can't be queued.
+    """
+    stash = StashHelpers.open_conn()
+    if stash is None:
+        return False
+    try:
+        stash.call_GQL(
+            """mutation($args: Map, $description: String) {
+                runPluginTask(
+                    plugin_id: "whisparr-sync", description: $description, args_map: $args
+                )
+            }""",
+            {
+                "args": {"scene_id": scene_id},
+                "description": f"Whisparr Sync: scene {scene_id}",
+            },
+        )
+    except Exception as e:
+        logger.warning("Could not queue scene %s, syncing it now: %s", scene_id, e)
+        return False
+    logger.info("Queued the sync of scene %s as a background task", scene_id)
+    return True
+
+
 def main(
     scene_id: Optional[int] = None,
     dev: Optional[bool] = False,
@@ -1678,7 +1706,10 @@ def main(
         hook_context: dict = args.get(
             "hookContext"
         ) or {}
-        scene_id = scene_id or hook_context.get("id")
+        hook_scene_id = hook_context.get("id")
+        if not scene_id and hook_scene_id and queue_scene_sync(hook_scene_id):
+            return
+        scene_id = scene_id or hook_scene_id or args.get("scene_id")
         if not scene_id:
             stash_log.info("No scene ID provided by hook.")
             if args.get("mode") in ("bulk", "bulk_fresh"):
