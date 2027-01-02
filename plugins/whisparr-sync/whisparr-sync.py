@@ -391,8 +391,8 @@ def rescan_folder(stash: StashInterface, folder: str, companions: bool) -> None:
             )
             return
         # The first scan moves the scene to its new path, and only a later one links
-        # subtitles that were renamed along with the video. Stash reloads its whole
-        # interface after each scan, so don't queue the second one without need.
+        # subtitles that were renamed along with the video. Stash can reload its
+        # whole interface when scans finish in quick succession, so don't queue the second one without need.
         for _ in range(2 if companions else 1):
             stash.metadata_scan(paths=[folder])
         logger.info("Queued Stash scan of %s", folder)
