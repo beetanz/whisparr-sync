@@ -143,14 +143,83 @@ class TestSafeMove:
                 safe_move(src, dst)
         assert not dst.exists() and src.read_bytes() == b"A"
 
-    def test_cross_filesystem_reports_clearly(self, env):
+    @pytest.fixture
+    def separate_mounts(self, env):
+        """Renames between folders fail like they do between two mounts."""
+        real = os.replace
+
+        def replace(src, dst):
+            if Path(src).parent != Path(dst).parent:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real(src, dst)
+
+        with patch("whisparr_sync.os.replace", side_effect=replace):
+            yield
+
+    def test_cross_filesystem_copies_then_deletes(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"A" * 5000)
+        os.utime(src, (1_000_000_000, 1_000_000_000))
+        dst = env.movie / "a.mp4"
+        safe_move(src, dst)
+        assert dst.read_bytes() == b"A" * 5000 and not src.exists()
+        assert dst.stat().st_mtime == 1_000_000_000
+        assert [p.name for p in env.movie.iterdir()] == ["a.mp4"]
+
+    def test_cross_filesystem_never_overwrites(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"NEW")
+        dst = env.file(env.movie / "a.mp4", b"OLD")
+        with pytest.raises(FileCollisionError):
+            safe_move(src, dst)
+        assert dst.read_bytes() == b"OLD" and src.read_bytes() == b"NEW"
+
+    def test_cross_filesystem_file_appearing_during_copy_wins(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"NEW")
+        dst = env.movie / "a.mp4"
+
+        def copy(fsrc, fdst, length):
+            assert not dst.exists()  # nothing to see until the copy is complete
+            fdst.write(fsrc.read())
+            dst.write_bytes(b"OTHER")
+
+        with patch("whisparr_sync.shutil.copyfileobj", side_effect=copy):
+            with pytest.raises(FileCollisionError):
+                safe_move(src, dst)
+        assert dst.read_bytes() == b"OTHER" and src.read_bytes() == b"NEW"
+        assert [p.name for p in env.movie.iterdir()] == ["a.mp4"]
+
+    @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "disk full"), None])
+    def test_cross_filesystem_failed_or_short_copy_keeps_source(
+        self, env, separate_mounts, error
+    ):
+        src = env.file(env.stash / "a.mp4", b"A" * 100)
+
+        def copy(fsrc, fdst, length):
+            fdst.write(fsrc.read(10))
+            if error:
+                raise error
+
+        with patch("whisparr_sync.shutil.copyfileobj", side_effect=copy):
+            with pytest.raises((OSError, WhisparrError)):
+                safe_move(src, env.movie / "a.mp4")
+        assert src.read_bytes() == b"A" * 100
+        assert list(env.movie.iterdir()) == []
+
+    def test_cross_filesystem_undeletable_source_leaves_one_file(
+        self, env, separate_mounts
+    ):
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
-        exdev = OSError(errno.EXDEV, "Invalid cross-device link")
-        with patch("whisparr_sync.os.replace", side_effect=exdev):
-            with pytest.raises(WhisparrError, match="different filesystems"):
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == src:
+                raise PermissionError("read-only")
+            real(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            with pytest.raises(PermissionError):
                 safe_move(src, dst)
-        assert not dst.exists() and src.exists()
+        assert src.read_bytes() == b"A" and not dst.exists()
 
 
 # ===========================================================================
