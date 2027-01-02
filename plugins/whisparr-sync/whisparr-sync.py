@@ -12,6 +12,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -169,38 +170,89 @@ def is_within(child: str, parent: str) -> bool:
 def safe_move(source: Path, target: Path) -> None:
     """Move `source` to `target` without ever overwriting another file.
 
-    The target name is reserved with O_CREAT|O_EXCL, so a concurrent mover or
-    an existing file makes this fail instead of being clobbered. The rename
-    then only replaces our own empty placeholder. Same-file moves are no-ops.
+    Across filesystems (or separate Docker mounts of the same one) a rename is
+    impossible, so the file is copied and the original deleted. Same-file moves
+    are no-ops.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        moved = _rename_exclusive(source, target)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        logger.info("%s is on another filesystem; copying it to %s", source, target)
+        _copy_and_delete(source, target)
+        moved = True
+    if not moved:
+        logger.info("Already in place: %s", target)
+        return
+    if not target.is_file() or source.exists():
+        raise WhisparrError(f"Move of {source} to {target} could not be verified")
+    logger.info("Moved %s -> %s", source, target)
+
+
+def _rename_exclusive(source: Path, target: Path) -> bool:
+    """Rename `source` to `target`; False if they already are the same file.
+
+    The target name is reserved with O_CREAT|O_EXCL, so a concurrent mover or
+    an existing file makes this fail instead of being clobbered. The rename
+    then only replaces our own empty placeholder.
+    """
     try:
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
         if source.exists() and os.path.samefile(source, target):
-            logger.info("Already in place: %s", target)
-            return
+            return False
         raise FileCollisionError(
             f"Not moving {source}: {target} already exists and is a different file"
         )
     os.close(fd)
     try:
         os.replace(source, target)  # rename() won't replace on Windows
-    except OSError as e:
-        try:
+    except OSError:
+        with contextlib.suppress(OSError):
             if target.stat().st_size == 0:
                 target.unlink()
-        except OSError:
-            pass
-        if e.errno == errno.EXDEV:
-            raise WhisparrError(
-                f"Cannot move {source} to {target}: different filesystems. "
-                f"Move it manually or put Stash's library on the same filesystem."
-            ) from e
         raise
-    if not target.is_file() or source.exists():
-        raise WhisparrError(f"Move of {source} to {target} could not be verified")
-    logger.info("Moved %s -> %s", source, target)
+    return True
+
+
+def _copy_and_delete(source: Path, target: Path) -> None:
+    """Move for when a rename is impossible. `source` is deleted last.
+
+    The copy gets its real name only once it is complete, so neither Whisparr
+    nor Stash can pick up a half-written video.
+    """
+    before = source.stat()
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=".partial")
+    partial = Path(name)
+    try:
+        with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        after = source.stat()
+        if (
+            partial.stat().st_size != before.st_size
+            or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
+        ):
+            raise WhisparrError(f"Copy of {source} is incomplete or the file changed meanwhile")
+        # Like a rename, keep owner, mode and times where the filesystem allows it.
+        with contextlib.suppress(OSError, AttributeError):  # no chown on Windows
+            os.chown(partial, before.st_uid, before.st_gid)
+        with contextlib.suppress(OSError):
+            shutil.copystat(source, partial)
+        _rename_exclusive(partial, target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    try:
+        source.unlink()
+    except OSError:
+        # Keep one file, not two: the original is still there.
+        if source.exists():
+            target.unlink()
+        raise
 
 
 def _try_lock(fd: int) -> bool:
