@@ -1,4 +1,5 @@
 WHISPARR_URL = "localhost:6969"
+WHISPARR_WEB_URL = ""
 WHISPARR_KEY = ""
 STASHDB_ENDPOINT_SUBSTR = "stashdb.org"
 MONITORED = true

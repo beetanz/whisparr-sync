@@ -41,6 +41,7 @@ class FakeWhisparr:
         self.command_statuses = command_statuses or {}
         self.rename_previews = rename_previews if rename_previews is not None else [[]]
         self.import_effect = import_effect or FakeWhisparr.register_imported_files
+        self.rescan_effect: Callable[["FakeWhisparr"], None] = lambda fake: None
         # Whisparr's own commands (e.g. RefreshMovie after add) listed by
         # GET /api/v3/command. Each dict: {"name", "body", "statuses": [...]}
         # where statuses are returned on successive list calls.
@@ -109,6 +110,8 @@ class FakeWhisparr:
             if data["status"] == "completed" and name == "ManualImport" and cid not in self._applied:
                 self._applied.add(cid)
                 self.import_effect(self, cbody)
+            if data["status"] == "completed" and name == "RescanMovie":
+                self.rescan_effect(self)
             return 200, build(data)
 
         if method == "GET" and path == "/api/v3/command":

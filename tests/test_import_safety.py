@@ -30,6 +30,7 @@ from whisparr_sync import (
     map_to_local_fs,
     process_single_scene,
     safe_move,
+    scene_status,
 )
 
 W_MOVIE = "/whisparr/Scene (2024)"
@@ -143,14 +144,89 @@ class TestSafeMove:
                 safe_move(src, dst)
         assert not dst.exists() and src.read_bytes() == b"A"
 
-    def test_cross_filesystem_reports_clearly(self, env):
+    @pytest.fixture
+    def separate_mounts(self, env):
+        """Renames between folders fail like they do between two mounts."""
+        real = os.replace
+
+        def replace(src, dst):
+            if Path(src).parent != Path(dst).parent:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real(src, dst)
+
+        with patch("whisparr_sync.os.replace", side_effect=replace):
+            yield
+
+    def test_cross_filesystem_copies_then_deletes(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"A" * 5000)
+        os.utime(src, (1_000_000_000, 1_000_000_000))
+        dst = env.movie / "a.mp4"
+        safe_move(src, dst)
+        assert dst.read_bytes() == b"A" * 5000 and not src.exists()
+        assert dst.stat().st_mtime == 1_000_000_000
+        assert [p.name for p in env.movie.iterdir()] == ["a.mp4"]
+
+    def test_cross_filesystem_copy_reports_progress(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"A" * (9 * 1024 * 1024))
+        with patch("whisparr_sync.report_progress") as report:
+            safe_move(src, env.movie / "a.mp4")
+        assert [round(c.args[0], 2) for c in report.call_args_list] == [0.44, 0.89, 1.0]
+
+    def test_cross_filesystem_never_overwrites(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"NEW")
+        dst = env.file(env.movie / "a.mp4", b"OLD")
+        with pytest.raises(FileCollisionError):
+            safe_move(src, dst)
+        assert dst.read_bytes() == b"OLD" and src.read_bytes() == b"NEW"
+
+    def test_cross_filesystem_file_appearing_during_copy_wins(self, env, separate_mounts):
+        src = env.file(env.stash / "a.mp4", b"NEW")
+        dst = env.movie / "a.mp4"
+
+        def copy(fsrc, fdst, size):
+            assert not dst.exists()  # nothing to see until the copy is complete
+            fdst.write(fsrc.read())
+            dst.write_bytes(b"OTHER")
+
+        with patch("whisparr_sync._copy_contents", side_effect=copy):
+            with pytest.raises(FileCollisionError):
+                safe_move(src, dst)
+        assert dst.read_bytes() == b"OTHER" and src.read_bytes() == b"NEW"
+        assert [p.name for p in env.movie.iterdir()] == ["a.mp4"]
+
+    @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "disk full"), None])
+    def test_cross_filesystem_failed_or_short_copy_keeps_source(
+        self, env, separate_mounts, error
+    ):
+        src = env.file(env.stash / "a.mp4", b"A" * 100)
+
+        def copy(fsrc, fdst, size):
+            fdst.write(fsrc.read(10))
+            if error:
+                raise error
+
+        with patch("whisparr_sync._copy_contents", side_effect=copy):
+            with pytest.raises((OSError, WhisparrError)):
+                safe_move(src, env.movie / "a.mp4")
+        assert src.read_bytes() == b"A" * 100
+        assert list(env.movie.iterdir()) == []
+
+    def test_cross_filesystem_undeletable_source_leaves_one_file(
+        self, env, separate_mounts
+    ):
         src = env.file(env.stash / "a.mp4", b"A")
         dst = env.movie / "a.mp4"
-        exdev = OSError(errno.EXDEV, "Invalid cross-device link")
-        with patch("whisparr_sync.os.replace", side_effect=exdev):
-            with pytest.raises(WhisparrError, match="different filesystems"):
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == src:
+                raise PermissionError("read-only")
+            real(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            with pytest.raises(PermissionError):
                 safe_move(src, dst)
-        assert not dst.exists() and src.exists()
+        assert src.read_bytes() == b"A" and not dst.exists()
 
 
 # ===========================================================================
@@ -677,3 +753,58 @@ class TestWindowsPaths:
         with pytest.raises(ManualImportError, match="Not moving"):
             iface.plan_import()
         assert src.read_bytes() == b"A"
+
+
+class TestSceneStatus:
+    """The state shown by the button on a scene's page."""
+
+    def status(self, env, iface, stash_ids=None):
+        file = iface.stash_scene.files[0]
+        stash = MagicMock()
+        stash.find_scene.return_value = {
+            "title": "Scene", "files": [{"path": str(file.path), "size": file.size}],
+            "stash_ids": stash_ids if stash_ids is not None
+            else [{"endpoint": "stashdb.org", "stash_id": "abc"}],
+        }
+        with patch("whisparr_sync.StashHelpers.open_conn", return_value=stash), \
+             patch("whisparr_sync.WhisparrInterface", return_value=iface):
+            return scene_status(iface.config, 1)
+
+    def test_ready_and_changes_nothing(self, env):
+        src, fake = env.file(env.stash / "a.mp4"), FakeWhisparr()
+        status = self.status(env, env.iface(fake, [src]))
+        assert status == {"state": "ready", "link": f"{URL}/movie/abc", "dryRun": False}
+        assert src.exists() and fake.posted("ManualImport") == []
+
+    def test_not_in_whisparr_yet(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        iface.find_existing_scene.return_value = None
+        assert self.status(env, iface)["state"] == "ready"
+
+    def test_imported_uses_the_browser_link(self, env):
+        src = env.file(env.movie / "a.mp4")
+        iface = env.iface(FakeWhisparr(movie_files=[env.movie_file(src)]), [src])
+        iface.config.WHISPARR_WEB_URL = "http://web"
+        status = self.status(env, iface)
+        assert (status["state"], status["link"]) == ("imported", "http://web/movie/abc")
+
+    def test_conflict_names_both_files(self, env):
+        src = env.file(env.stash / "a.mp4")
+        other = env.movie_file(env.file(env.movie / "b.mp4", b"other one"), size=9)
+        with patch("whisparr_sync.conflict_details", return_value={"files": "both"}):
+            status = self.status(env, env.iface(FakeWhisparr(movie_files=[other]), [src]))
+        assert (status["state"], status["files"]) == ("conflict", "both")
+
+    def test_move_files_off_explains_itself(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")], move=False)
+        status = self.status(env, iface)
+        assert status["state"] == "ready" and "MOVE_FILES" in status["message"]
+
+    def test_no_stashdb_id(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        assert self.status(env, iface, stash_ids=[]) == {"state": "none"}
+
+    def test_whisparr_unreachable(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        iface.find_existing_scene.side_effect = WhisparrError("down")
+        assert self.status(env, iface) == {"state": "failed", "message": "down"}

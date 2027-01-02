@@ -51,7 +51,8 @@ class FakeServer(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["query"]
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        query = request["query"]
         if urlsplit(self.path).path != "/graphql":
             self.server.unexpected.append(f"POST {self.path}")
             return self.send_error(404)
@@ -81,6 +82,9 @@ class FakeServer(BaseHTTPRequestHandler):
             data = {"configuration": {"plugins": {"whisparr-sync": settings}}}
         elif "query FindScene" in query:
             data = {"findScene": scene}
+        elif "runPluginTask" in query:
+            self.server.queued.append(request["variables"]["args"])
+            data = {"runPluginTask": "1"}
         else:
             self.server.unexpected.append(query)
             return self.send_error(400)
@@ -115,6 +119,7 @@ class FakeServer(BaseHTTPRequestHandler):
 def server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
     httpd.cookies, httpd.whisparr_requests, httpd.unexpected = set(), [], []
+    httpd.queued = []
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
@@ -151,15 +156,24 @@ def test_hook_run_from_the_built_zip(tmp_path, server):
     }
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1"
-    run = subprocess.run(
-        [str(python), str(plugin_dir / "whisparr-sync.py")],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        cwd=tmp_path / "stash",
-        env=env,
-        timeout=600,
-    )
+
+    def run_plugin(args):
+        return subprocess.run(
+            [str(python), str(plugin_dir / "whisparr-sync.py")],
+            input=json.dumps({**payload, "args": args}),
+            capture_output=True,
+            text=True,
+            cwd=tmp_path / "stash",
+            env=env,
+            timeout=600,
+        )
+
+    # The hook only queues a background task, which Stash then runs.
+    hook = run_plugin(payload["args"])
+    assert hook.returncode == 0, hook.stdout + hook.stderr
+    assert server.queued == [{"scene_id": 1}], hook.stdout + hook.stderr
+    assert not server.whisparr_requests
+    run = run_plugin(server.queued[0])
 
     output = run.stdout + run.stderr
     assert run.returncode == 0, output
