@@ -26,6 +26,10 @@ settings:
   WHISPARR_URL:
     displayName: Whisparr URL
     type: STRING
+  WHISPARR_WEB_URL:
+    displayName: Whisparr URL for the browser
+    description: Only needed if your browser can't open the Whisparr URL above, e.g. a Docker name or a proxy. Used for the link of the button on scene pages.
+    type: STRING
   WHISPARR_KEY:
     displayName: Whisparr API Key
     type: STRING

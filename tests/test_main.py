@@ -1,4 +1,5 @@
 """Tests for main() entry-point routing."""
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,6 +46,15 @@ def test_background_task_processes_the_queued_scene(run_main):
     _, single = run_main({"args": {"scene_id": 42}}, queued=True)
     assert single.call_args.kwargs["scene_id"] == 42
     assert whisparr_sync.report_progress is not None
+
+
+def test_status_prints_the_answer_for_the_page(run_main, capsys):
+    with patch.object(whisparr_sync, "scene_status", return_value={"state": "ready"}) as status, \
+         patch.object(whisparr_sync.logging, "disable"):
+        _, single = run_main({"args": {"mode": "status", "scene_id": 42}})
+    single.assert_not_called()
+    assert status.call_args.args[1] == 42
+    assert json.loads(capsys.readouterr().out) == {"output": {"state": "ready"}}
 
 
 @pytest.mark.parametrize("error, queued", [(None, True), (RuntimeError("no"), False)])

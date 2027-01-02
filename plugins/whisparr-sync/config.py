@@ -25,6 +25,7 @@ DEFAULT_LOG_DIR = "whisparr-sync-logs"
 class PluginConfig(BaseModel):
     # Core
     WHISPARR_URL: str
+    WHISPARR_WEB_URL: Optional[str] = None  # for links in the browser
     WHISPARR_KEY: str = Field(repr=False)  # keep it out of logged reprs
     STASHDB_ENDPOINT_SUBSTR: str = "stashdb.org"
 
@@ -168,6 +169,11 @@ class PluginConfig(BaseModel):
         if not v.startswith(("http://", "https://")):
             v = f"http://{v}"
         return v.rstrip("/")
+
+    @field_validator("WHISPARR_WEB_URL", mode="before")
+    @classmethod
+    def normalize_web_url(cls, v):
+        return cls.normalize_url(v) if str(v or "").strip() else None
 
 
 # =========================

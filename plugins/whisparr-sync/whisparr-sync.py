@@ -1673,6 +1673,45 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
                 time.sleep(config.BULK_DELAY_SECONDS)
 
 
+def scene_status(config: "PluginConfig", scene_id: int) -> dict:
+    """What a sync would find, for the button on the scene's page. Changes nothing.
+
+    state: "none" (not syncable), "ready", "imported", "conflict" or "failed".
+    """
+    try:
+        scene = StashSceneModel(
+            **StashHelpers.open_conn().find_scene(scene_id),
+            stashdb_endpoint_substr=config.STASHDB_ENDPOINT_SUBSTR,
+        )
+        if scene.stashdb_id is None or has_ignored_tag(scene, config.IGNORE_TAGS):
+            return {"state": "none"}
+        status = {
+            "state": "ready",
+            "link": f"{config.WHISPARR_WEB_URL or config.WHISPARR_URL}/movie/{scene.stashdb_id}",
+            "dryRun": config.DRY_RUN,
+        }
+        whisparr = WhisparrInterface(config=config, stash_scene=scene)
+        whisparr.whisparr_scene = whisparr.find_existing_scene()
+        if not whisparr.whisparr_scene:
+            return status
+        try:
+            if whisparr.plan_import().action == "already_imported":
+                status["state"] = "imported"
+        except ImportConflictError as e:
+            files = whisparr._distinct_movie_files()
+            status.update(
+                state="conflict",
+                message=str(e),
+                stashFile=str(scene.files[0].path),
+                whisparrFile=str(files[0].path) if files else None,
+            )
+        except MoveRequiredError as e:
+            status["message"] = str(e)
+        return status
+    except Exception as e:
+        return {"state": "failed", "message": str(e)}
+
+
 def queue_scene_sync(scene_id: int) -> bool:
     """Sync the scene as a Stash background task instead of inside the hook.
 
@@ -1722,6 +1761,10 @@ def main(
         hook_context: dict = args.get(
             "hookContext"
         ) or {}
+        if args.get("mode") == "status":
+            logging.disable(logging.CRITICAL)  # runs whenever a scene is opened
+            print(json.dumps({"output": scene_status(config, int(args["scene_id"]))}))
+            return
         hook_scene_id = hook_context.get("id")
         if not scene_id and hook_scene_id and queue_scene_sync(hook_scene_id):
             return

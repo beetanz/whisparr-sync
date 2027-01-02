@@ -14,6 +14,7 @@ Automated management of scene files, including:
 ## How It Works
 
 - When a scene is updated, if it has a **StashDB ID**, the plugin adds or updates the corresponding movie in Whisparr. This runs as a background task, so saving a scene doesn't wait for it; see `Settings → Tasks` for its progress. If the file has to be copied, a short notification says so.  
+- The **⇄ button** in a scene's toolbar syncs it without an edit. Green means Whisparr has this file (click to open it there), orange that Whisparr has a different file for the scene, red that the sync failed.  
 - Scenes containing **ignored tags** are **skipped entirely** — no API calls or file processing are performed.  
 - The scene's file is imported into Whisparr. Whisparr stores **one file per scene**, so for a Stash scene with several files only Stash's **primary file** is used; the others are left untouched.  
 - If the file is outside the Whisparr scene folder it is moved there first (`MOVE_FILES`). A move never overwrites an existing file.  
@@ -97,6 +98,7 @@ In the Stash plugin settings, enter the mapping as `/media=/data`.
 | Setting | Description | Default |
 | --- | --- | --- |
 | `WHISPARR_URL` | Base URL to your Whisparr instance. `http://` is added if no scheme is given; trailing slashes are removed. | `"localhost:6969"` |
+| `WHISPARR_WEB_URL` | Address of Whisparr for links in the browser. Only needed if the browser can't open `WHISPARR_URL`, e.g. a Docker name or a proxy. | `""` |
 | `WHISPARR_KEY` | API key from Whisparr (`Settings → General → Security`). | `""` |
 | `STASHDB_ENDPOINT_SUBSTR` | Substring to identify the correct StashDB endpoint in scene external IDs. | `"stashdb.org"` |
 | `MONITORED` | When `true`, a movie is monitored once the plugin has imported its file. New movies are added unmonitored, so one reported as `NeedsMove` or failing to import is not searched for. An existing movie is only changed when a sync imports a file into it. | `True` |

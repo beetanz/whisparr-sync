@@ -30,6 +30,7 @@ from whisparr_sync import (
     map_to_local_fs,
     process_single_scene,
     safe_move,
+    scene_status,
 )
 
 W_MOVIE = "/whisparr/Scene (2024)"
@@ -752,3 +753,58 @@ class TestWindowsPaths:
         with pytest.raises(ManualImportError, match="Not moving"):
             iface.plan_import()
         assert src.read_bytes() == b"A"
+
+
+class TestSceneStatus:
+    """The state shown by the button on a scene's page."""
+
+    def status(self, env, iface, stash_ids=None):
+        file = iface.stash_scene.files[0]
+        stash = MagicMock()
+        stash.find_scene.return_value = {
+            "title": "Scene", "files": [{"path": str(file.path), "size": file.size}],
+            "stash_ids": stash_ids if stash_ids is not None
+            else [{"endpoint": "stashdb.org", "stash_id": "abc"}],
+        }
+        with patch("whisparr_sync.StashHelpers.open_conn", return_value=stash), \
+             patch("whisparr_sync.WhisparrInterface", return_value=iface):
+            return scene_status(iface.config, 1)
+
+    def test_ready_and_changes_nothing(self, env):
+        src, fake = env.file(env.stash / "a.mp4"), FakeWhisparr()
+        status = self.status(env, env.iface(fake, [src]))
+        assert status == {"state": "ready", "link": f"{URL}/movie/abc", "dryRun": False}
+        assert src.exists() and fake.posted("ManualImport") == []
+
+    def test_not_in_whisparr_yet(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        iface.find_existing_scene.return_value = None
+        assert self.status(env, iface)["state"] == "ready"
+
+    def test_imported_uses_the_browser_link(self, env):
+        src = env.file(env.movie / "a.mp4")
+        iface = env.iface(FakeWhisparr(movie_files=[env.movie_file(src)]), [src])
+        iface.config.WHISPARR_WEB_URL = "http://web"
+        status = self.status(env, iface)
+        assert (status["state"], status["link"]) == ("imported", "http://web/movie/abc")
+
+    def test_conflict_names_both_files(self, env):
+        src = env.file(env.stash / "a.mp4")
+        other = env.movie_file(env.file(env.movie / "b.mp4", b"other one"), size=9)
+        status = self.status(env, env.iface(FakeWhisparr(movie_files=[other]), [src]))
+        assert status["state"] == "conflict"
+        assert (status["stashFile"], status["whisparrFile"]) == (str(src), other["path"])
+
+    def test_move_files_off_explains_itself(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")], move=False)
+        status = self.status(env, iface)
+        assert status["state"] == "ready" and "MOVE_FILES" in status["message"]
+
+    def test_no_stashdb_id(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        assert self.status(env, iface, stash_ids=[]) == {"state": "none"}
+
+    def test_whisparr_unreachable(self, env):
+        iface = env.iface(FakeWhisparr(), [env.file(env.stash / "a.mp4")])
+        iface.find_existing_scene.side_effect = WhisparrError("down")
+        assert self.status(env, iface) == {"state": "failed", "message": "down"}
