@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  // Stash runs plugin scripts again after every library scan.
+  // Stash can run plugin scripts again when several scans finish in quick succession.
   if (window.whisparrSyncLoaded) return;
   window.whisparrSyncLoaded = true;
 
