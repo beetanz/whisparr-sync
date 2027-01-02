@@ -2,6 +2,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from tests.fake_whisparr import MOVIE_ID, URL, FakeWhisparr
 from whisparr_sync import (ImportPlan, PluginConfig, StashFile,
                            StashSceneModel, WhisparrInterface, WhisparrScene,
@@ -104,6 +106,7 @@ class TestProcessSceneFollowsVideo:
         assert _names(stash_dir) == []
         assert _names(movie_dir) == ["a.funscript", "a.mp4", "a.srt"]
         assert iface.moved_to == movie_dir.as_posix()
+        assert iface.has_companions
 
     def test_move_then_rename(self, tmp_path):
         iface, stash_dir, movie_dir = _interface(tmp_path, rename_to="b.mp4")
@@ -145,18 +148,19 @@ class TestRescanFolder:
         }
         return stash
 
-    def test_scans_a_library_folder_twice(self):
+    @pytest.mark.parametrize("companions, scans", [(True, 2), (False, 1)])
+    def test_scans_a_library_folder(self, companions, scans):
         stash = self._stash("/data")
-        rescan_folder(stash, "/data/whisparr/Movie")
-        assert stash.metadata_scan.call_count == 2
+        rescan_folder(stash, "/data/whisparr/Movie", companions)
+        assert stash.metadata_scan.call_count == scans
         stash.metadata_scan.assert_called_with(paths=["/data/whisparr/Movie"])
 
     def test_outside_every_library(self):
         stash = self._stash("/data/stash")
-        rescan_folder(stash, "/data/whisparr/Movie")
+        rescan_folder(stash, "/data/whisparr/Movie", False)
         stash.metadata_scan.assert_not_called()
 
     def test_stash_error_is_not_raised(self):
         stash = self._stash("/data")
         stash.metadata_scan.side_effect = Exception("down")
-        rescan_folder(stash, "/data/x")
+        rescan_folder(stash, "/data/x", False)

@@ -5,6 +5,9 @@ exec:
   - python
   - "{pluginDir}/whisparr-sync.py"
 interface: raw
+ui:
+  javascript:
+    - whisparr-sync.js
 
 hooks:
   - name: Add on scene update

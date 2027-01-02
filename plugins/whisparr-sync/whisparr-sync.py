@@ -12,13 +12,14 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, Type,
+from typing import (Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Type,
                     Union)
 
 from deps import ensure_dependencies
@@ -41,6 +42,9 @@ from stashapi.stashapp import StashInterface
 from urllib3.util.retry import Retry
 
 logger: logging.Logger = logging.getLogger("whisparr_sync")
+# Set while one scene is synced in a background task: its progress bar then shows
+# the copy, which also makes whisparr-sync.js tell the user about it.
+report_progress: Optional[Callable[[float], None]] = None
 # =========================
 # Custom Exceptions
 # =========================
@@ -169,38 +173,99 @@ def is_within(child: str, parent: str) -> bool:
 def safe_move(source: Path, target: Path) -> None:
     """Move `source` to `target` without ever overwriting another file.
 
-    The target name is reserved with O_CREAT|O_EXCL, so a concurrent mover or
-    an existing file makes this fail instead of being clobbered. The rename
-    then only replaces our own empty placeholder. Same-file moves are no-ops.
+    Across filesystems (or separate Docker mounts of the same one) a rename is
+    impossible, so the file is copied and the original deleted. Same-file moves
+    are no-ops.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        moved = _rename_exclusive(source, target)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        logger.info("%s is on another filesystem; copying it to %s", source, target)
+        _copy_and_delete(source, target)
+        moved = True
+    if not moved:
+        logger.info("Already in place: %s", target)
+        return
+    if not target.is_file() or source.exists():
+        raise WhisparrError(f"Move of {source} to {target} could not be verified")
+    logger.info("Moved %s -> %s", source, target)
+
+
+def _rename_exclusive(source: Path, target: Path) -> bool:
+    """Rename `source` to `target`; False if they already are the same file.
+
+    The target name is reserved with O_CREAT|O_EXCL, so a concurrent mover or
+    an existing file makes this fail instead of being clobbered. The rename
+    then only replaces our own empty placeholder.
+    """
     try:
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
         if source.exists() and os.path.samefile(source, target):
-            logger.info("Already in place: %s", target)
-            return
+            return False
         raise FileCollisionError(
             f"Not moving {source}: {target} already exists and is a different file"
         )
     os.close(fd)
     try:
         os.replace(source, target)  # rename() won't replace on Windows
-    except OSError as e:
-        try:
+    except OSError:
+        with contextlib.suppress(OSError):
             if target.stat().st_size == 0:
                 target.unlink()
-        except OSError:
-            pass
-        if e.errno == errno.EXDEV:
-            raise WhisparrError(
-                f"Cannot move {source} to {target}: different filesystems. "
-                f"Move it manually or put Stash's library on the same filesystem."
-            ) from e
         raise
-    if not target.is_file() or source.exists():
-        raise WhisparrError(f"Move of {source} to {target} could not be verified")
-    logger.info("Moved %s -> %s", source, target)
+    return True
+
+
+def _copy_contents(src: BinaryIO, dst: BinaryIO, size: int) -> None:
+    copied, percent = 0, -1
+    while chunk := src.read(4 * 1024 * 1024):
+        dst.write(chunk)
+        copied += len(chunk)
+        if report_progress and size and copied * 100 // size > percent:
+            percent = copied * 100 // size
+            report_progress(copied / size)
+
+
+def _copy_and_delete(source: Path, target: Path) -> None:
+    """Move for when a rename is impossible. `source` is deleted last.
+
+    The copy gets its real name only once it is complete, so neither Whisparr
+    nor Stash can pick up a half-written video.
+    """
+    before = source.stat()
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=".partial")
+    partial = Path(name)
+    try:
+        with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
+            _copy_contents(src, dst, before.st_size)
+            dst.flush()
+            os.fsync(dst.fileno())
+        after = source.stat()
+        if (
+            partial.stat().st_size != before.st_size
+            or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
+        ):
+            raise WhisparrError(f"Copy of {source} is incomplete or the file changed meanwhile")
+        # Like a rename, keep owner, mode and times where the filesystem allows it.
+        with contextlib.suppress(OSError, AttributeError):  # no chown on Windows
+            os.chown(partial, before.st_uid, before.st_gid)
+        with contextlib.suppress(OSError):
+            shutil.copystat(source, partial)
+        _rename_exclusive(partial, target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    try:
+        source.unlink()
+    except OSError:
+        # Keep one file, not two: the original is still there.
+        if source.exists():
+            target.unlink()
+        raise
 
 
 def _try_lock(fd: int) -> bool:
@@ -310,7 +375,7 @@ def move_companions(old_video: Path, new_video: Path) -> None:
         logger.warning("Could not look for files next to %s: %s", old_video, e)
 
 
-def rescan_folder(stash: StashInterface, folder: str) -> None:
+def rescan_folder(stash: StashInterface, folder: str, companions: bool) -> None:
     """Ask Stash to scan the folder a scene's file was moved or renamed in, so
     it follows the file. Problems are logged: the files are already in place.
     """
@@ -325,9 +390,10 @@ def rescan_folder(stash: StashInterface, folder: str) -> None:
                 folder,
             )
             return
-        # Queued twice: the first scan moves the scene to its new path, and only
-        # a later one links subtitles that were renamed along with the video.
-        for _ in range(2):
+        # The first scan moves the scene to its new path, and only a later one links
+        # subtitles that were renamed along with the video. Stash can reload its
+        # whole interface when scans finish in quick succession, so don't queue the second one without need.
+        for _ in range(2 if companions else 1):
             stash.metadata_scan(paths=[folder])
         logger.info("Queued Stash scan of %s", folder)
     except Exception as e:
@@ -609,6 +675,7 @@ class WhisparrInterface:
         self.dry_run: bool = config.DRY_RUN
         # Folder Stash needs to scan because the video moved or was renamed
         self.moved_to: Optional[str] = None
+        self.has_companions = False
         self.rename_sent = False
 
     def process_scene(self) -> None:
@@ -702,6 +769,7 @@ class WhisparrInterface:
                 move_companions(previous, current)
         if current != old:
             self.moved_to = current.parent.as_posix()
+            self.has_companions = bool(companion_files(current))
 
     def find_existing_scene(self) -> Optional[WhisparrScene]:
         status, scenes = self.http_json(
@@ -1479,7 +1547,7 @@ def process_single_scene(config, scene_id):
         return "Failed"
     finally:
         if whisparr.moved_to:
-            rescan_folder(stash, whisparr.moved_to)
+            rescan_folder(stash, whisparr.moved_to, whisparr.has_companions)
     # Not "Success": bulk resume skips Success rows, so a dry run must not
     # mark scenes as done.
     return "DryRun" if config.DRY_RUN else "Success"
@@ -1605,13 +1673,41 @@ def bulk_processor(config: "PluginConfig", fresh: bool = False) -> None:
                 time.sleep(config.BULK_DELAY_SECONDS)
 
 
+def queue_scene_sync(scene_id: int) -> bool:
+    """Sync the scene as a Stash background task instead of inside the hook.
+
+    Stash only answers a scene update once its hooks are done, so moving a
+    large file here would keep the page loading. False if it can't be queued.
+    """
+    stash = StashHelpers.open_conn()
+    if stash is None:
+        return False
+    try:
+        stash.call_GQL(
+            """mutation($args: Map, $description: String) {
+                runPluginTask(
+                    plugin_id: "whisparr-sync", description: $description, args_map: $args
+                )
+            }""",
+            {
+                "args": {"scene_id": scene_id},
+                "description": f"Whisparr Sync: scene {scene_id}",
+            },
+        )
+    except Exception as e:
+        logger.warning("Could not queue scene %s, syncing it now: %s", scene_id, e)
+        return False
+    logger.info("Queued the sync of scene %s as a background task", scene_id)
+    return True
+
+
 def main(
     scene_id: Optional[int] = None,
     dev: Optional[bool] = False,
     bulk: Optional[bool] = False,
     fresh: Optional[bool] = False,
 ) -> None:
-    global logger
+    global logger, report_progress
     config: Optional["PluginConfig"] = preprocessor(dev)
     if not config:
         stash_log.error("Configuration could not be loaded; exiting.")
@@ -1626,7 +1722,12 @@ def main(
         hook_context: dict = args.get(
             "hookContext"
         ) or {}
-        scene_id = scene_id or hook_context.get("id")
+        hook_scene_id = hook_context.get("id")
+        if not scene_id and hook_scene_id and queue_scene_sync(hook_scene_id):
+            return
+        if not scene_id and not hook_scene_id and args.get("scene_id"):
+            report_progress = stash_log.progress
+        scene_id = scene_id or hook_scene_id or args.get("scene_id")
         if not scene_id:
             stash_log.info("No scene ID provided by hook.")
             if args.get("mode") in ("bulk", "bulk_fresh"):
